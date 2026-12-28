@@ -80,6 +80,9 @@ struct K2CohortCache {
     pkg_roots: Map<(bool, str, str), Vec<K2CohortRoot>> = Map.new()
     by_key: Map<blood.Hash, K2PreparedCohort> = Map.new()
     scratch_dirs: Vec<str> = []
+    /// The cones of the last cohort asked about, by test definition (`cone_verdicts.blood`).
+    cones: Option<(blood_core.Product, Map<blood.ingest.Lineage, blood.Hash>)> = .None
+    cone_memo: blood.cone.Memo = blood.cone.Memo.new()
 }
 
 priv fn k2_unit_source_pairs(units: Vec<blood.query.DevRow>) -> Vec<(blood.link.UnitId, blood_core.DefName)> {

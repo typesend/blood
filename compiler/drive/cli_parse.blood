@@ -1423,6 +1423,7 @@ priv fn verb_help_notes(word: str) -> Vec<str> {
                 env.push("BLOOD_TEST_ALL_REACHING=1 (same as --all-reaching), ")
                 env.push("BLOOD_TEST_PROFILE=1 (phase timings), ")
                 env.push("BLOOD_NO_VERDICT_CACHE=1 (bypass cached verdicts), ")
+                env.push("BLOOD_SHARED_VERDICTS=DIR|0 (share passes through DIR; default: all checkouts of this user), ")
                 env.push("BLOOD_JOBS=N (parallel workers; default uses RAM/cgroup memory limit)")
                 env
             },
