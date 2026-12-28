@@ -783,7 +783,7 @@ test "cli_parse: blood <verb> -h prints that verb's synopsis, never the everyday
     let text = render_cli_error(CliError.VerbHelpRequested { verb: "test" })
     assert text.contains("usage: blood test") && !text.contains("bench      statistical")
     assert try { let _ = pa(["help", "--all"])?; false } catch { e => e is CliError.HelpAllRequested }
-    assert cli_usage().split("\n").len() <= 19
+    assert cli_usage().split("\n").len() <= 20
 }
 
 test "cli_parse: --color and --no-color follow last-flag-wins before and after verb, stop at --, and validate values" {
@@ -1485,6 +1485,7 @@ priv fn base_argv_for_verb(verb: str) -> Vec<str> {
     if verb == "build" { return ["build", "app.main", "-o", "out"] }
     if verb == "run" { return ["run"] }
     if verb == "profile" { return ["profile", "app.main"] }
+    if verb == "cone" { return ["cone", "app.main"] }
     if verb == "map" { return ["map"] }
     if verb == "guide" { return ["guide"] }
     if verb == "rewrite" { return ["rewrite", "--pass", "namespace-semicolon"] }
@@ -3351,7 +3352,7 @@ test "cli_parse: NoStore verbs refuse and hide globals they do not honor" {
     assert rw_ok.db == "x" && rw_ok.db_explicit && rw_ok.db_from_flag && !rw_ok.frozen && !rw_ok.read_only_store
 }
 
-test "cli_parse: --read-only-store is accepted on the 11 store verbs and independent of --frozen" {
+test "cli_parse: --read-only-store is accepted on the 12 store verbs and independent of --frozen" {
     let accepted: Vec<(str, Vec<str>)> = [
         ("cache", ["cache", "prune"]),
         ("load", ["load", "."]),
@@ -3363,6 +3364,7 @@ test "cli_parse: --read-only-store is accepted on the 11 store verbs and indepen
         ("build", ["build", "app.main"]),
         ("run", ["run", "app.main"]),
         ("profile", ["profile", "app.main"]),
+        ("cone", ["cone", "app.main"]),
         ("map", ["map"]),
     ]
     let count: u64 = 0
