@@ -1,0 +1,219 @@
+/// The comparison over hand-built lists. `compiler/drive/cone_compare_tests.blood` covers the
+/// command over real programs.
+namespace blood.cone;
+
+priv fn mark(n: u64) -> blood.Hash { blood.digest("blood.cone.test", blood_core.packed(n).view_of()) }
+
+priv fn callee(name: str, code: u64) -> Callee { Callee { key: name.clone(), name: name.clone(), code: mark(code) } }
+
+/// A function with code `code`, own bytes `own`, calling `calls` in order.
+priv fn func(name: str, code: u64, own: u64, move calls: Vec<Callee>) -> Function {
+    Function {
+        name: name.clone(), code: .Some(mark(code)), linked: .Some(mark(0)),
+        detail: .Some(Detail { own: mark(own), calls, loose: [] }),
+    }
+}
+
+priv fn leaf_fn(name: str, code: u64) -> Function { func(name, code, code, []) }
+
+priv fn generic(name: str, definition: u64) -> Function {
+    Function { name: name.clone(), note: "generic", definition: .Some(mark(definition)) }
+}
+
+priv fn impl_of(name: str, definition: u64) -> Function {
+    Function { name: name.clone(), note: "impl", definition: .Some(mark(definition)), only_if_edited: true }
+}
+
+priv fn names(xs: Vec<Entry>) -> str { std.text.join([e.name.clone() for e in xs], " ") }
+
+priv fn renames(xs: Vec<Rename>) -> str {
+    std.text.join(["${std.text.join(r.from, ",")}>${std.text.join(r.to, ",")}" for r in xs], " ")
+}
+
+priv fn nothing(c: Comparison) -> bool { c.changed.len() + c.added.len() + c.removed.len() + c.linked.len() + c.edited.len() + c.unknown.len() == 0 }
+
+test "the same functions on both sides are unchanged" {
+    let side: Vec<Function> = [leaf_fn("app.a", 1), leaf_fn("app.b", 2)]
+    let c = compare(side, side)
+    assert nothing(c) && c.renamed.len() == 0
+    assert c.unchanged == 2
+    assert c.verdict() == .Same
+}
+
+test "one code under a new name is a rename and nothing else" {
+    let c = compare([leaf_fn("app.old", 1), leaf_fn("app.keep", 2)], [leaf_fn("app.new", 1), leaf_fn("app.keep", 2)])
+    assert renames(c.renamed) == "app.old>app.new"
+    assert nothing(c)
+    assert c.verdict() == .Same
+}
+
+test "functions that share a code keep their short names when they move" {
+    let c = compare([leaf_fn("a.zero", 1), leaf_fn("a.none", 1)], [leaf_fn("b.none", 1), leaf_fn("b.zero", 1)])
+    assert renames(c.renamed) == "a.none>b.none a.zero>b.zero"
+}
+
+test "renames that can't be told apart are reported as one group" {
+    let c = compare([leaf_fn("app.a", 1), leaf_fn("app.b", 1)], [leaf_fn("app.c", 1), leaf_fn("app.d", 1)])
+    assert renames(c.renamed) == "app.a,app.b>app.c,app.d"
+    assert c.verdict() == .Same
+    let fewer = compare([leaf_fn("app.a", 1), leaf_fn("app.b", 1)], [leaf_fn("app.c", 1)])
+    assert renames(fewer.renamed) == "app.a,app.b>app.c"
+    assert fewer.verdict() == .Differs
+}
+
+test "a copy of a kept function is added, not renamed" {
+    let c = compare([leaf_fn("app.a", 1)], [leaf_fn("app.a", 1), leaf_fn("app.b", 1)])
+    assert names(c.added) == "app.b"
+    assert c.renamed.len() == 0
+}
+
+test "an edit is its function's own change and its caller's only through the call" {
+    let old: Vec<Function> = [func("app.go", 10, 5, [callee("app.area", 1)]), leaf_fn("app.area", 1)]
+    let new: Vec<Function> = [func("app.go", 11, 5, [callee("app.area", 2)]), func("app.area", 2, 2, [])]
+    let c = compare(old, new)
+    assert c.changed.len() == 2
+    assert c.changed[0].name == "app.area" && c.changed[0].own == .Some(true)
+    assert c.changed[1].name == "app.go" && c.changed[1].own == .Some(false)
+    assert std.text.join(c.changed[1].through, " ") == "app.area"
+}
+
+test "switching a call to another function is the caller's own change" {
+    let c = compare([func("app.go", 10, 5, [callee("app.f", 1)])], [func("app.go", 11, 5, [callee("app.g", 2)])])
+    assert c.changed[0].own == .Some(true)
+}
+
+test "swapping the order of two calls is the caller's own change" {
+    let old: Vec<Function> = [func("app.go", 10, 5, [callee("app.f", 1), callee("app.g", 2)])]
+    let new: Vec<Function> = [func("app.go", 11, 5, [callee("app.g", 2), callee("app.f", 1)])]
+    assert compare(old, new).changed[0].own == .Some(true)
+}
+
+test "a renamed callee with the same code is not the caller's change" {
+    let old: Vec<Function> = [func("app.go", 10, 5, [callee("app.f", 1), callee("app.h", 7)])]
+    let new: Vec<Function> = [func("app.go", 11, 5, [callee("app.g", 1), callee("app.h", 8)])]
+    let c = compare(old, new)
+    assert c.changed[0].own == .Some(false)
+    assert std.text.join(c.changed[0].through, " ") == "app.h"
+}
+
+test "calls without an order match however they are listed" {
+    let old = func("app.go", 10, 5, [])
+    let new = func("app.go", 11, 5, [])
+    if old.detail is .Some(d) { old.detail = .Some(Detail { own: d.own, calls: [], loose: [callee("app.f", 1), callee("app.g", 2)] }) }
+    if new.detail is .Some(d) { new.detail = .Some(Detail { own: d.own, calls: [], loose: [callee("app.g", 3), callee("app.f", 1)] }) }
+    assert compare([old], [new]).changed[0].own == .Some(false)
+}
+
+test "without detail a change is reported and not attributed" {
+    let old = Function { name: "app.go", code: .Some(mark(1)) }
+    let new = Function { name: "app.go", code: .Some(mark(2)) }
+    let c = compare([old], [new])
+    assert c.changed[0].own == .None
+    assert c.verdict() == .Differs
+}
+
+test "a definition with no hash is listed even when nobody edited it" {
+    let c = compare([generic("app.same", 1)], [generic("app.same", 1)])
+    assert names(c.unknown) == "app.same"
+    assert c.unknown[0].note == "generic; its definition is unchanged"
+    assert c.edited.len() == 0
+    assert c.verdict() == .Unsure
+}
+
+test "an edited definition with no hash is a difference" {
+    let c = compare([generic("app.same", 1), generic("app.id", 2)], [generic("app.same", 1), generic("app.id", 3)])
+    assert names(c.edited) == "app.id"
+    assert c.edited[0].note == "generic"
+    assert names(c.unknown) == "app.same"
+    assert c.verdict() == .Differs
+}
+
+test "an edit that gives or takes the hash away is a difference" {
+    let coded = leaf_fn("app.f", 1)
+    coded.definition = .Some(mark(1))
+    for c in [compare([coded.clone()], [generic("app.f", 2)]), compare([generic("app.f", 2)], [coded.clone()])] {
+        assert names(c.edited) == "app.f" && c.unknown.len() == 0
+        assert c.verdict() == .Differs
+    }
+    let untouched_text = compare([coded], [generic("app.f", 1)])
+    assert names(untouched_text.unknown) == "app.f" && untouched_text.edited.len() == 0
+}
+
+test "a definition that could not be read is never called edited or unchanged" {
+    let unread = Function { name: "app.id", note: "generic" }
+    let c = compare([generic("app.id", 1)], [unread])
+    assert names(c.unknown) == "app.id" && c.unknown[0].note == "generic"
+    assert c.edited.len() == 0 && c.unchanged == 0
+}
+
+test "a definition that is not a function is listed only when edited" {
+    let kept = compare([impl_of("app.A", 1), impl_of("app.B", 2)], [impl_of("app.A", 1), impl_of("app.C", 2)])
+    assert nothing(kept)
+    let edited = compare([impl_of("app.A", 1), impl_of("app.B", 2)], [impl_of("app.A", 9), impl_of("app.C", 3)])
+    assert names(edited.edited) == "app.A"
+    assert names(edited.added) == "app.C"
+    assert names(edited.removed) == "app.B"
+}
+
+test "added and removed functions are listed, hashed or not" {
+    let c = compare([leaf_fn("app.gone", 1), generic("app.old", 4)], [leaf_fn("app.fresh", 2), generic("app.new", 5)])
+    assert names(c.added) == "app.fresh app.new"
+    assert names(c.removed) == "app.gone app.old"
+    assert c.unknown.len() == 0
+}
+
+test "a change beside the code is listed apart from the code" {
+    let old = leaf_fn("app.main", 1)
+    let new = leaf_fn("app.main", 1)
+    new.linked = .Some(mark(9))
+    let c = compare([old], [new])
+    assert std.text.join(c.linked, " ") == "app.main"
+    assert c.changed.len() == 0 && c.unchanged == 1
+    assert c.verdict() == .Differs
+}
+
+test "a name held twice on one side is not compared" {
+    let c = compare([leaf_fn("app.a", 1), leaf_fn("app.a", 2)], [leaf_fn("app.a", 1)])
+    assert names(c.unknown) == "app.a"
+    assert c.unchanged == 0
+}
+
+/// `leaf_fn` whose C could not be hashed.
+priv fn unread_fn(name: str, code: u64) -> Function {
+    let out = leaf_fn(name, code)
+    out.linked = .None
+    out
+}
+
+test "what was read beside the code on one side only can't be told" {
+    for c in [compare([leaf_fn("app.a", 1)], [unread_fn("app.a", 1)]), compare([unread_fn("app.a", 1)], [leaf_fn("app.a", 1)])] {
+        assert names(c.unknown) == "app.a"
+        assert c.unchanged == 0 && c.linked.len() == 0
+        assert c.verdict() == .Unsure
+    }
+}
+
+test "what was read beside the code on neither side is never the same" {
+    let c = compare([unread_fn("app.a", 1)], [unread_fn("app.a", 1)])
+    assert names(c.unknown) == "app.a"
+    assert c.unchanged == 0
+    assert c.verdict() == .Unsure
+    let edited = compare([unread_fn("app.a", 1)], [unread_fn("app.a", 2)])
+    assert edited.changed.len() == 1 && names(edited.unknown) == "app.a"
+    assert edited.verdict() == .Differs
+}
+
+test "a renamed function is still judged by what runs beside it" {
+    let changed = leaf_fn("app.new", 1)
+    changed.linked = .Some(mark(9))
+    let c = compare([leaf_fn("app.old", 1)], [changed])
+    assert renames(c.renamed) == "app.old>app.new"
+    assert std.text.join(c.linked, " ") == "app.new"
+    assert c.verdict() == .Differs
+    let unread = compare([leaf_fn("app.old", 1)], [unread_fn("app.new", 1)])
+    assert names(unread.unknown) == "app.new"
+    assert unread.verdict() == .Unsure
+    let group = compare([leaf_fn("app.a", 1), leaf_fn("app.b", 1)], [unread_fn("app.c", 1), unread_fn("app.d", 1)])
+    assert names(group.unknown) == "app.c app.d"
+    assert group.verdict() == .Unsure
+}
