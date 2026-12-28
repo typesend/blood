@@ -1,22 +1,31 @@
 /// Gives the executable a release build is about to link its cone record.
 namespace blood.drive;
 
-/// The build flags that change the bytes of the output.
-priv fn cone_record_flags(cmd: Command) -> str {
+/// The build flags that change the bytes of the output, whether the command line or the environment
+/// asked for them.
+priv fn cone_record_flags(cmd: Command) -> str needs { std.os.Libc } {
     let .Build { kind, symbols, strip_blame, sanitizer, lto, pgo, opt, .. } = cmd else { return "" }
     let out = "--release"
     if opt is .Some(level) {
         let flag = blood.drive_core.opt_level_clang_flag(level)
         out.push(" --opt ${flag[2..flag.len()]}")
     }
-    if lto is .Some(mode) {
-        out.push(match mode { .Off => " --lto off", .Thin => " --lto thin", .Full => " --lto full" })
+    let asked_lto = match lto {
+        .Some(mode) => mode
+        .None => blood.drive_core.lto_mode()
     }
-    if pgo is .Some(mode) {
-        out.push(match mode { .Off => " --pgo off", .Generate { .. } => " --pgo generate", .Use { .. } => " --pgo use" })
+    match asked_lto {
+        .Off => if lto is .Some(_) { out.push(" --lto off") }
+        .Thin => out.push(" --lto thin")
+        .Full => out.push(" --lto full")
+    }
+    match blood.drive_core.pgo_mode_or_env(pgo) {
+        .Off => if pgo is .Some(_) { out.push(" --pgo off") }
+        .Generate { .. } => out.push(" --pgo generate")
+        .Use { .. } => out.push(" --pgo use")
     }
     if sanitizer.flag() is .Some(flag) { out.push(" $flag") }
-    if symbols { out.push(" --symbols") }
+    if symbols || blood.drive_core.env_is_one("BLOOD_KEEP_SYMS") { out.push(" --symbols") }
     if strip_blame { out.push(" --strip-blame") }
     if kind is .HostExport { out.push(" --export-rt") }
     out
