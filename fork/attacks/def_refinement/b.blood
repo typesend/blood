@@ -1,0 +1,10 @@
+namespace lab
+
+pub type Small = u64 where self < 100
+pub fn f<T>(t: T, n: u64) -> u64 { let s = Small(n)
+ let _ = s
+ n }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64, 50u64)}\n")?
+}

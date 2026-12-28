@@ -1,0 +1,7 @@
+namespace lab
+
+pub fn add(n: u64, by: u64 = 1) -> u64 { n + by }
+pub fn f<T>(t: T) -> u64 { add(1) }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64)}\n")?
+}

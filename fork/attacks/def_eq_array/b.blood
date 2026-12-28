@@ -1,0 +1,12 @@
+namespace lab
+
+pub struct M { c: u64 }
+impl Eq for M { fn eq(a: Self, b: Self) -> bool { a.c != b.c } }
+pub fn f<T>(x: T) -> bool {
+    let a = [M { c: 5 }, M { c: 5 }]
+    let b = [M { c: 6 }, M { c: 6 }]
+    a == b
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64)}\n")?
+}

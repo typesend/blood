@@ -1,0 +1,14 @@
+namespace lab
+
+pub trait Name { fn name(x: Self) -> str }
+impl Name for u64 { fn name(x: Self) -> str { "n" } }
+
+/// Says what the first one is called.
+pub fn renamed<Left: Name, Right>(a: Left, move b: Right) -> str {
+    // kept for a moment
+    let kept = a.name()
+    kept
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${renamed(1u64, 2u64)}\n")?
+}

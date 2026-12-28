@@ -1,0 +1,14 @@
+namespace lab
+
+pub service A { fn x() -> u64 }
+pub service B { fn x() -> u64 }
+pub layer One: A { fn x() -> u64 { 1 } }
+pub layer Two: B { fn x() -> u64 { 2 } }
+pub fn f() -> u64 needs { B } { B.x() }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let x = 0u64
+    provide { Two } {
+        x = f()
+    }
+    std.sys.Stdio.write_out("${x}\n")?
+}

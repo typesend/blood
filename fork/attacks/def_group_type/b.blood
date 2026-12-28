@@ -1,0 +1,9 @@
+namespace lab
+
+pub enum Tree { Leaf, Node { kid: Branch } }
+pub struct Branch { left: Vec<Tree> }
+impl std.Show for Tree { fn show(t: Self, mut s: str) { match t { .Leaf => s.push("LEAF"), .Node { kid } => s.push("n${kid.left.len()}") } } }
+pub fn f<T>(x: T, t: Tree) -> str { "${t}" }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(0u64, Tree.Leaf)}\n")?
+}

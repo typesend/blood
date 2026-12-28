@@ -1,0 +1,11 @@
+namespace lab
+
+pub fn a1() -> u64 { 1 }
+pub fn a2() -> u64 { 2 }
+pub fn a3() -> u64 { 3 }
+pub fn helper(x: u64) -> u64 { x + 1 }
+pub fn f<T>(t: T, mut b: std.meta.Builder) -> std.meta.Expr { quote { helper(1u64) } }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${helper(1u64)}\n")?
+}

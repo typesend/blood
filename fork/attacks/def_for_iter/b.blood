@@ -1,0 +1,13 @@
+namespace lab
+
+pub struct It { n: u64 }
+impl std.Iter<u64> for It { fn next(mut s: Self) -> Option<u64> { if s.n == 0 { .None } else { s.n -= 1; .Some(2) } } }
+pub fn f<T>(x: T) -> u64 {
+    let t = 0u64
+    let it = It { n: 3 }
+    for v in it { t += v }
+    t
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64)}\n")?
+}

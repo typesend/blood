@@ -1,0 +1,7 @@
+namespace lab
+
+pub const LIMIT: u64 = 7
+pub fn f<T>(t: T, n: u64) -> bool { n > LIMIT }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64, 5)}\n")?
+}

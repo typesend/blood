@@ -1,0 +1,9 @@
+namespace lab
+
+@repr(u8)
+pub enum E { A, B }
+pub fn f<T>(t: T, n: u64) -> u64 { std.mem.size_of<E>() }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64, 50u64)}\n")?
+}

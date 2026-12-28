@@ -1,0 +1,8 @@
+namespace lab
+
+pub trait Greet { fn hi(x: Self) -> u64 { 1 } }
+impl Greet for u64 {}
+pub fn f<T: Greet>(x: T) -> u64 { x.hi() }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64)}\n")?
+}

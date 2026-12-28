@@ -1,0 +1,9 @@
+namespace lab
+
+pub struct M { x: u64 }
+pub fn M.a(m: M) -> u64 { m.x + 10 }
+pub fn M.b(m: M) -> u64 { m.x + 1 }
+pub fn f<T>(t: T, m: M) -> u64 { M.a(m) - M.b(m) * 1 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64, M { x: 5 })}\n")?
+}

@@ -1,0 +1,9 @@
+namespace lab
+
+pub trait Greet { fn hi(x: Self) -> u64 { 1 } }
+pub struct M { c: u64 }
+impl Greet for M { fn hi(x: Self) -> u64 { 2 } }
+pub fn f<T>(t: T, m: M) -> u64 { m.hi() }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64, M { c: 0 })}\n")?
+}

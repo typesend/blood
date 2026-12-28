@@ -1,0 +1,10 @@
+namespace lab
+
+pub trait Tag { fn tag(x: Self) -> str }
+pub struct Box<T> { v: T }
+impl<T: Tag> Tag for Box<T> { fn tag(b: Self) -> str { "BOX ${b.v.tag()}" } }
+impl Tag for u64 { fn tag(x: Self) -> str { "u" } }
+pub fn f<T: Tag>(move x: T) -> str { Box<T> { v: x }.tag() }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64)}\n")?
+}
