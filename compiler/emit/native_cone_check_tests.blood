@@ -56,6 +56,9 @@ test "inline assembly that reads a file is refused, wherever it is written" {
         assert nct_c(mut disk, root, "macro", "#define J(a) a##sm__\nJ(__a)(\".include \\\"$root/x.s\\\"\");", [])? == want
         assert nct_c(mut disk, root, "release", "#ifdef __OPTIMIZE__\n$include\n#endif", [])? == want
         assert nct_c(mut disk, root, "test", "#ifndef __OPTIMIZE__\n$include\n#endif", [])? == want
+        for san in ["address_sanitizer", "thread_sanitizer", "undefined_behavior_sanitizer"] {
+            assert nct_c(mut disk, root, san, "#if __has_feature($san)\n$include\n#endif", [])? == want
+        }
         npt_write("$root/m.S", "\n")?
         assert nct_answer(mut disk, root, NativeLinkSpec { c_sources: ["$root/m.S"] })? == "m.S: only a `.c` or `.m` source with no flag that rewrites preprocessing or assembly can be checked"
     }
@@ -113,6 +116,9 @@ test "a library the cone would not hash is refused" {
         assert nct_answer(mut disk, root, host)? == "hashed"
         npt_write("$root/libz.a", "INPUT(libother.a)\n")?
         let script = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: ["z"], lib_dirs: [root.clone()] } }
-        assert nct_answer(mut disk, root, script)? == "libz.a: it is a linker script or a thin archive, which names files the cone does not hash"
+        let refused = "libz.a: it is a linker script or a thin archive, which names files the cone does not hash"
+        assert nct_answer(mut disk, root, script)? == refused
+        npt_write("$root/libz.a", "!<thin>\n")?
+        assert nct_answer(mut disk, root, script)? == refused
     }
 }

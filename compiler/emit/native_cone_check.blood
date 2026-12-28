@@ -12,14 +12,14 @@ priv const NATIVE_CONE_CLOCK: str = "blood_cone_clock"
 
 /// Refuse C whose behaviour can depend on a byte that is not in `files`, the walk's own list.
 ///
-/// Clang preprocesses each source as a test build and as a release build would, and each answer the
-/// digest cannot back is an error naming the source: inline assembly that may read a file (the
+/// Clang preprocesses each source as a test, a release and each sanitized build would, and each
+/// answer the digest cannot back is an error naming the source: inline assembly that may read a file (the
 /// scanner the object cache uses), a file Clang opened outside `NATIVE_CONE_HOST` that the walk did
 /// not follow, `#pragma comment(lib, ..)`, and the clock macros. The package's own files may not
 /// name `__FILE__`, and `ld_flags` may not add a library directory of its own.
 priv fn native_cone_check(mut disk: blood.drive_core.Disk, link: NativeLinkSpec, files: Vec<StagedFile>) needs { std.os.Libc } fails { EmitFault } {
     for f in link.inputs.ld_flags {
-        if f.starts_with("-L") && !blood.drive_core.pkg_system_dir(f[2u64..f.len()]) {
+        if f.starts_with("-L") && !native_cone_is_host("${f[2u64..f.len()]}/", link.c_sources) {
             native_cone_refuse(f, "the cone only hashes libraries found through `lib_dirs`")?
         }
     }
@@ -40,7 +40,14 @@ priv fn native_cone_check(mut disk: blood.drive_core.Disk, link: NativeLinkSpec,
         blood.drive_core.IoFailed { path, code } => fail EmitFault.Io { op: .Write, code, path }
     }
     defer { let _ = (try std.os.remove_all(dir)).ok() }
-    for purpose in [blood.drive_core.EmitPurpose.Test, blood.drive_core.EmitPurpose.Release] {
+    // A sanitizer defines macros of its own, so C can hide a read from the other builds behind one.
+    for (purpose, san) in [
+        (blood.drive_core.EmitPurpose.Test, compiler.Sanitizer.None),
+        (blood.drive_core.EmitPurpose.Release, compiler.Sanitizer.None),
+        (blood.drive_core.EmitPurpose.Test, compiler.Sanitizer.Address),
+        (blood.drive_core.EmitPurpose.Test, compiler.Sanitizer.Thread),
+        (blood.drive_core.EmitPurpose.Test, compiler.Sanitizer.Undefined),
+    ] {
         let cc = probe_cc(cc_path, purpose)?
         let plan = try {
             native_plan_for_target(link, dir, native_prepare_cc(link, cc_path, target)?, cc, target, purpose)?
@@ -53,6 +60,7 @@ priv fn native_cone_check(mut disk: blood.drive_core.Disk, link: NativeLinkSpec,
         for k in 0u64..plan.sources.len() {
             let s = plan.sources[k]
             let flags = native_flags(plan.c_flags, s.flags)
+            for f in sanitizer_c_flags(san) { flags.push(f.clone()) }
             if !local_source_cacheable(s.path, flags) {
                 native_cone_refuse(s.path, "only a `.c` or `.m` source with no flag that rewrites preprocessing or assembly can be checked")?
             }
