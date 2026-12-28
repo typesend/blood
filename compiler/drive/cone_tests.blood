@@ -105,3 +105,40 @@ test "a function that quotes a definition is refused, and so is its caller" {
         assert all.text.contains("  app.go (a function quotes a definition") && all.text.contains("  app.see (a function quotes a definition")
     }
 }
+
+/// Definitions of `namespace app`, those a store is to number first, then the rest.
+const CONE_HISTORY_FIRST: str = "service Beta { fn b() -> u64; }\nstruct Late { n: u64 }\nstruct Pt { x: u64, y: u64 }\n"
+const CONE_HISTORY_REST: str = "service Alpha { fn a(x: u64) -> u64; }\nlayer Alpha.Live: Alpha { fn a(x: u64) -> u64 { x + 1 } }\nlayer Beta.Live: Beta { fn b() -> u64 { 7 } }\nstruct Early { n: u64 }\ntrait Area { fn area(x: Self) -> u64; }\nimpl Area for Pt { fn area(x: Self) -> u64 { x.x * x.y } }\nfn both() -> u64 needs { Alpha, Beta } { Alpha.a(Beta.b()) }\npub fn wired() -> u64 { provide { Alpha.Live, Beta.Live } { both() } }\nfn risky(n: u64) -> u64 fails { Early, Late } { if n == 1 { fail Early { n } }\n if n == 2 { fail Late { n } }\n n }\npub fn handle(n: u64) -> u64 { try { risky(n)? } catch { Early { n } => n, Late { .. } => 3 } }\nfn measure<T: Area>(x: T) -> u64 { Area.area(x) }\nconst ORIGIN: Pt = Pt { x: 4, y: 9 }\npub fn areas() -> u64 { measure(ORIGIN.clone()) + measure(Pt { x: 1, y: 1 }) }\nfn ping(n: u64) -> u64 { if n == 0 { 1 } else { pong(n - 1) } }\nfn pong(n: u64) -> u64 { if n == 0 { 2 } else { ping(n - 1) } }\nfn apply(f: u64 -> u64, x: u64) -> u64 { f(x) }\npub fn go(k: u64) -> u64 { apply({ v => v + k }, ping(k)) }\n"
+/// Definitions nothing refers to, whose names sort before and after all of the above.
+const CONE_HISTORY_OTHER: str = "service A0 { fn a0() -> u64; }\nstruct A1 { n: u64 }\nfn a2(x: A1) -> u64 { x.n }\nstruct Zz { n: u64 }\nfn zz(x: Zz) -> u64 { x.n }\n"
+
+priv fn cone_load(dir: str, db: str) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault } {
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    let lib = QueryStd {}
+    let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 1, c: 1, d: 77 }, "")?
+    let out = qv2_run(b2b_inv(db, .Load { dir: dir.clone(), mode: .Full }), dir, mut lib, id, mut prof)?
+    if out.code != 0 { std.testing.assert_eq(out.text, "", "the load failed") }
+}
+
+test "a cone does not depend on what else the store holds or has held" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-history")?
+        defer { std.os.remove_all(dir) ?? () }
+        b2b_put("$dir/app", "package.blood", "Package { name: \"app\" }\n")
+
+        // One store sees the later names first, then gains unrelated ones, then loses them.
+        b2b_put("$dir/app", "lib.blood", "namespace app\n$CONE_HISTORY_FIRST")
+        cone_load("$dir/app", "$dir/old")?
+        b2b_put("$dir/app", "lib.blood", "namespace app\n$CONE_HISTORY_FIRST$CONE_HISTORY_REST$CONE_HISTORY_OTHER")
+        cone_load("$dir/app", "$dir/old")?
+        let crowded = cone_at("$dir/app", "$dir/old", "app")?.text
+        b2b_put("$dir/app", "lib.blood", "namespace app\n$CONE_HISTORY_FIRST$CONE_HISTORY_REST")
+
+        let fresh = cone_at("$dir/app", "$dir/new", "app")?
+        assert fresh.code == 0
+        for name in ["app.wired", "app.handle", "app.areas", "app.go"] { assert fresh.text.contains("  $name\n") }
+        assert cone_at("$dir/app", "$dir/old", "app")?.text == fresh.text
+        // The unrelated definitions moved nothing while they were there.
+        for line in fresh.text.split("\n") { assert crowded.contains(line) }
+    }
+}
