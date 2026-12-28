@@ -1,0 +1,11 @@
+namespace lab
+
+pub trait Name { fn name(x: Self) -> str }
+impl Name for u64 { fn name(x: Self) -> str { "n" } }
+pub fn f<X: Name, Y>(first: X, move second: Y) -> str {
+    let held = first.name()
+    held
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64, 2u64)}\n")?
+}

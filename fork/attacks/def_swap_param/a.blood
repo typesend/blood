@@ -1,0 +1,11 @@
+namespace lab
+
+pub trait Name { fn name(x: Self) -> str }
+pub struct A { a: u64 }
+pub struct B { b: u64 }
+impl Name for A { fn name(x: Self) -> str { "A" } }
+impl Name for B { fn name(x: Self) -> str { "B" } }
+pub fn f<X: Name, Y: Name>(x: X, y: Y) -> str { x.name() }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(A { a: 1 }, B { b: 2 })}\n")?
+}

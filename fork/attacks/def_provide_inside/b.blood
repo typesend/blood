@@ -1,0 +1,14 @@
+namespace lab
+
+pub service S { fn n() -> u64 }
+pub layer L: S { fn n() -> u64 { 2 } }
+pub fn f<T>(t: T) -> u64 {
+    let x = 0u64
+    provide { L } {
+        x = S.n()
+    }
+    x
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64)}\n")?
+}

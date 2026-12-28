@@ -1,0 +1,10 @@
+namespace lab
+
+pub struct M { c: u64 }
+impl Eq for M { fn eq(a: Self, b: Self) -> bool { a.c == b.c } }
+impl Ord for M { fn cmp(a: Self, b: Self) -> std.Ordering { b.c.cmp(a.c) }
+    fn unordered(a: Self) -> bool { false } }
+pub fn f<T>(t: T) -> bool { (M { c: 1 }, 0u64) < (M { c: 2 }, 0u64) }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64)}\n")?
+}

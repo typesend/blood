@@ -1,0 +1,7 @@
+namespace lab
+
+pub fn f<T>(t: T, x: u8) -> u8 { std.u8.rotate_left(x, 3) }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = f(1u64, 33)
+    std.sys.Stdio.write_out("${n}\n")?
+}

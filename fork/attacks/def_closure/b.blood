@@ -1,0 +1,10 @@
+namespace lab
+
+pub fn apply(g: u64 -> u64) -> u64 { g(10) }
+pub fn f<T>(t: T) -> u64 {
+    let k = 3u64
+    apply({ v => v + k + 2 })
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64)}\n")?
+}

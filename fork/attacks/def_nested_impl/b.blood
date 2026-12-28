@@ -1,0 +1,13 @@
+namespace lab
+
+pub trait Greet { fn hi(x: Self) -> u64 }
+pub struct M { pub v: u64 }
+pub struct Wrap<T> { pub inner: T }
+impl<T: Greet> Greet for Wrap<T> { fn hi(x: Self) -> u64 { x.inner.hi() * 2 } }
+impl Greet for M { fn hi(x: Self) -> u64 { 2 } }
+pub fn g<T: Greet>(x: T) -> u64 { x.hi() }
+pub fn f<U>(u: U) -> u64 { g(Wrap { inner: Wrap { inner: M { v: 1 } } }) }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64)}\n")?
+}

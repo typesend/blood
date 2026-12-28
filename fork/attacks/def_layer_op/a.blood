@@ -1,0 +1,14 @@
+namespace lab
+
+pub service Log { fn low() -> u64
+    fn high() -> u64 }
+pub layer L: Log { fn low() -> u64 { 1 }
+    fn high() -> u64 { 2 } }
+pub fn f() -> u64 needs { Log } { Log.low() }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let x = 0u64
+    provide { L } {
+        x = f()
+    }
+    std.sys.Stdio.write_out("${x}\n")?
+}

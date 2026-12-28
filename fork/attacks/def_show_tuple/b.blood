@@ -1,0 +1,8 @@
+namespace lab
+
+pub struct M { c: u64 }
+impl std.Show for M { fn show(m: Self, mut s: str) { s.push("M") } }
+pub fn f<T>(t: T) -> str { "${(M { c: 1 }, 2u64)}" }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64)}\n")?
+}

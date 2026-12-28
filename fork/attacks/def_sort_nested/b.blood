@@ -1,0 +1,13 @@
+namespace lab
+
+pub struct M { pub v: u64 }
+impl std.Eq for M { fn eq(x: M, y: M) -> bool { x.v == y.v } }
+impl std.Ord for M { fn unordered(x: M) -> bool { false }
+ fn cmp(x: M, y: M) -> std.Ordering { if x.v > y.v { .Less } else { .Greater } } }
+pub fn f<U>(u: U) -> u64 { let v: Vec<(u64, M)> = [(1u64, M { v: 1 }), (1u64, M { v: 2 })]
+ v.sort()
+ v[0].1.v }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64)}\n")?
+}

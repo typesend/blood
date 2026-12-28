@@ -1,0 +1,8 @@
+namespace lab
+
+pub struct Cursor { at: u64 }
+pub fn Cursor.next_record(c: Cursor) -> u64 { c.at + 1 }
+pub fn f<T>(x: T, c: Cursor) -> u64 { c.next_record() }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64, Cursor { at: 5 })}\n")?
+}

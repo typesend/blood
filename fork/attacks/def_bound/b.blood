@@ -1,0 +1,10 @@
+namespace lab
+
+pub trait Loud { fn say(x: Self) -> str }
+pub trait Quiet { fn say(x: Self) -> str }
+impl Loud for u64 { fn say(x: Self) -> str { "LOUD" } }
+impl Quiet for u64 { fn say(x: Self) -> str { "quiet" } }
+pub fn f<T: Quiet>(x: T) -> str { x.say() }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64)}\n")?
+}

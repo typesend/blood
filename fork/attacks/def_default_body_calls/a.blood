@@ -1,0 +1,10 @@
+namespace lab
+
+pub struct M { c: u64 }
+impl std.Show for M { fn show(m: Self, mut s: str) { s.push("m") } }
+pub trait Greet { fn hi(x: Self) -> str { "${M { c: 1 }}" } }
+impl Greet for u64 {}
+pub fn f<T: Greet>(x: T) -> str { x.hi() }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64)}\n")?
+}

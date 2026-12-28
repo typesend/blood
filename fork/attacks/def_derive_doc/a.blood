@@ -1,0 +1,21 @@
+namespace lab
+
+pub fn see(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let text = std.meta.str_lit(mut b, std.meta.def_info(s, s.target).doc)
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    std.meta.define(b, [], str_ty, text)
+}
+
+@deriver(lab.see)
+pub trait Seen { fn seen() -> str }
+
+/// one
+@derive(lab.Seen)
+pub fn six() -> u32 { 6 }
+
+pub fn f<T>(t: T) -> str { Seen_for_six() }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = f(1u64)
+    std.sys.Stdio.write_out("${s}\n")?
+}

@@ -1,0 +1,8 @@
+namespace lab
+
+@derive(std.Show)
+pub struct M { b: u64 }
+pub fn f<T>(t: T, m: M) -> str { "${m}" }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(1u64, M { b: 1 })}\n")?
+}
