@@ -1,0 +1,147 @@
+/// Tests for `cone_upgrade.blood`: which packages are compared, what the comparison says of the
+/// hashes and calls of two versions, and what is said when it can't. The hashes are made up.
+namespace blood.drive;
+
+priv fn cu_dep(name: str, c: str, deps: Vec<str> = [], version: str = "1.0.0") -> blood.drive_core.LockedDep {
+    blood.drive_core.LockedDep { name: name.clone(), version: version.clone(), rev: c.repeat(40), hash: "blake3:${c.repeat(64)}", deps: deps.clone() }
+}
+
+priv fn cu_mark(n: u64) -> blood.Hash { blood.digest("blood.cone.test", blood_core.packed(n).view_of()) }
+
+priv fn cu_def(n: u64) -> str { blood.cone.def_text(cu_mark(n)) }
+
+priv fn cu_fn(name: str, n: u64) -> blood.drive_core.ConeLockFn {
+    blood.drive_core.ConeLockFn { name: name.clone(), def: cu_def(n) }
+}
+
+priv fn cu_blank(name: str) -> blood.drive_core.ConeLockFn {
+    blood.drive_core.ConeLockFn { name: name.clone(), why: "not followed" }
+}
+
+/// Own bytes `own`, calling `calls` (name and hash) in order.
+priv fn cu_detail(own: u64, calls: Vec<(str, u64)> = []) -> blood.cone.Detail {
+    blood.cone.Detail { own: cu_mark(own), calls: [blood.cone.Callee { key: n.clone(), name: n.clone(), code: cu_mark(c) } for (n, c) in calls], loose: [] }
+}
+
+priv fn cu_hashed(functions: Vec<blood.drive_core.ConeLockFn>, linked_c: str = "") -> ConeHashed {
+    ConeHashed { entry: blood.drive_core.ConeLockPackage { name: "p", hash: "h", linked_c: linked_c.clone(), functions: functions.clone() } }
+}
+
+priv fn cu_failed(why: str) -> ConeHashed {
+    ConeHashed { entry: blood.drive_core.ConeLockPackage { name: "p", hash: "h", not_hashed: why.clone() } }
+}
+
+priv fn cu_compare(old: ConeHashed, new: ConeHashed) -> ConeUpgrade {
+    cone_compare_entries(cone_upgrade_of(cu_dep("p", "1"), cu_dep("p", "2", [], "1.1.0")), old, new)
+}
+
+test "a package moves when its trees or those under it do, and only then" {
+    let prior = blood.drive_core.PackageLock { deps: [cu_dep("a", "1", ["b"]), cu_dep("b", "2"), cu_dep("c", "3"), cu_dep("gone", "4")] }
+    let lock = blood.drive_core.PackageLock { deps: [cu_dep("a", "1", ["b"]), cu_dep("b", "9"), cu_dep("c", "3"), cu_dep("new", "5")] }
+    let moved: Vec<str> = [now.name.clone() for (_, now) in cone_moved(prior, lock)]
+    assert moved == ["a", "b"]
+    assert cone_moved(prior, prior).len() == 0u64
+}
+
+test "the same hashes, however their package was edited, are no change" {
+    let side = cu_hashed([cu_fn("p.a", 1u64), cu_fn("p.Show_for_T", 2u64)])
+    let u = cu_compare(side, side)
+    assert u.cannot == "" && u.comparison is .Some(_) && !u.linked_c_changed
+    assert cone_upgrade_text([u]) == "functions of p (1.0.0 -> 1.1.0):\n  no function changed (2 compared)\n"
+}
+
+test "own edits are told from callees', and renamed, added and removed are listed" {
+    let old = cu_hashed([cu_fn("p.own", 1u64), cu_fn("p.through", 2u64), cu_fn("p.both", 7u64), cu_fn("p.old", 3u64), cu_fn("p.gone", 4u64), cu_blank("p.c")])
+    let new = cu_hashed([cu_fn("p.own", 11u64), cu_fn("p.through", 12u64), cu_fn("p.both", 17u64), cu_fn("p.renamed", 3u64), cu_fn("p.fresh", 6u64), cu_blank("p.c")])
+    old.details.insert("p.own", cu_detail(100u64))
+    new.details.insert("p.own", cu_detail(101u64))
+    old.details.insert("p.through", cu_detail(200u64, [("p.h", 20u64)]))
+    new.details.insert("p.through", cu_detail(200u64, [("p.h", 21u64)]))
+    old.details.insert("p.both", cu_detail(300u64, [("p.h", 20u64)]))
+    new.details.insert("p.both", cu_detail(301u64, [("p.h", 21u64)]))
+    let text = cone_upgrade_text([cu_compare(old, new)])
+    for line in [
+        "  changed, own code:\n    p.both (and through p.h)\n    p.own\n",
+        "  changed, only through what they call:\n    p.through (through p.h)\n",
+        "  renamed:\n    p.old -> p.renamed\n",
+        "  added:\n    p.fresh\n",
+        "  removed:\n    p.gone\n",
+        "  can't tell:\n    p.c (not followed)\n",
+        "  3 changed, 1 added, 1 removed, 1 renamed, 0 unchanged, 1 can't be told\n",
+    ] {
+        assert text.contains(line)
+    }
+}
+
+test "without the sources a change is still listed, as its own or a callee's" {
+    let text = cone_upgrade_text([cu_compare(cu_hashed([cu_fn("p.a", 1u64)]), cu_hashed([cu_fn("p.a", 2u64)]))])
+    assert text.contains("  changed, own code or a callee's:\n    p.a\n")
+}
+
+test "a change to a package's C is said once, and apart from its functions" {
+    let fns: Vec<blood.drive_core.ConeLockFn> = [cu_fn("p.a", 1u64), cu_fn("p.b", 2u64)]
+    let changed = cu_compare(cu_hashed(fns, "one"), cu_hashed(fns, "two"))
+    assert changed.linked_c_changed
+    assert cone_upgrade_text([changed]) == "functions of p (1.0.0 -> 1.1.0):\n  the C this package links changed\n  no function changed (2 compared)\n"
+    let unread = cu_hashed(fns)
+    unread.entry.linked_c_why = "cannot follow it"
+    let untold = cu_compare(cu_hashed(fns, "one"), unread)
+    assert !untold.linked_c_changed && untold.linked_c_unknown == "cannot follow it"
+}
+
+test "a hash that can't be read is said to be so, not unchanged" {
+    let bad = blood.drive_core.ConeLockFn { name: "p.a", def: "def1:00" }
+    let read = cone_read_function(bad, Map.new())
+    assert read.def is .None && read.note == "its recorded hash can't be read"
+    let u = cu_compare(cu_hashed([bad.clone()]), cu_hashed([bad]))
+    let c = u.comparison.clone() ?? blood.cone.Comparison {}
+    assert c.unchanged == 0u64 && c.unknown.len() == 1u64
+    assert cone_read_hash(cu_def(1u64)) is .Some(_)
+    assert cone_read_hash("cone1:${cu_mark(1u64).hex()}") is .None
+}
+
+test "a version that has no record says why, and blames neither package" {
+    let of = cone_upgrade_of(cu_dep("p", "1"), cu_dep("p", "2"))
+    let hashed = cu_hashed([cu_fn("p.a", 1u64)])
+    for (old, new, want) in [
+        (cu_failed(CONE_UNCACHED), hashed.clone(), "the previous version isn't in this machine's package cache"),
+        (cu_failed("x"), hashed.clone(), "this compiler can't hash the previous version: x"),
+        (hashed.clone(), cu_failed("y"), "this compiler can't hash the new version: y"),
+    ] {
+        let u = cone_compare_entries(of.clone(), old, new)
+        assert u.comparison is .None && u.cannot == want
+    }
+    // Same version and revision text: what moved is under it.
+    assert cone_upgrade_heading(cone_upgrade_of(cu_dep("p", "1"), cu_dep("p", "1"))) == "p (its own files are the same; a dependency moved)"
+}
+
+test "the report follows the command's output, and is a field of its JSON" {
+    let u = cu_compare(cu_hashed([cu_fn("p.a", 1u64)]), cu_hashed([cu_fn("p.a", 2u64)]))
+    let plain = blood.diag.Rendered { text: "pkg: updated\n", code: 0u8 }
+    assert cone_upgrade_attach(plain.clone(), [], .Compact).text == "pkg: updated\n"
+    assert cone_upgrade_attach(plain, [u.clone()], .Compact).text.starts_with("pkg: updated\nfunctions of p (")
+    let json = cone_upgrade_attach(blood.diag.Rendered { text: "{\"ok\":true}\n", code: 0u8 }, [u], .Json).text
+    assert json.starts_with("{\"ok\":true,\"functions\":[{\"name\":\"p\"")
+    assert std.json.Value.parse(json.trim())?.is_object()
+}
+
+test "what was recorded stands in for sources that aren't cached, and only if it compares" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "cone-upgrade")?
+        defer { std.os.remove_all(dir) ?? () }
+        let prior = blood.drive_core.PackageLock { deps: [cu_dep("p", "1")] }
+        let lock = blood.drive_core.PackageLock { deps: [cu_dep("p", "2")] }
+        let made: Vec<ConeHashed> = [ConeHashed { entry: blood.drive_core.ConeLockPackage { name: "p", hash: lock.deps[0u64].hash.clone(), functions: [cu_fn("p.a", 2u64)] } }]
+        let hasher = ConeHasher { exe: "$dir/none", format: "f", blood_version: "v", std_id: "s" }
+        let out = cone_upgrade(dir, prior, lock, .None, made, .Some(hasher.clone()))
+        assert out.len() == 1u64 && out[0u64].cannot == "the previous version isn't in this machine's package cache"
+        let held = blood.drive_core.ConeLockPackage { name: "p", hash: prior.deps[0u64].hash.clone(), functions: [cu_fn("p.a", 1u64)] }
+        let recorded = blood.drive_core.ConeLock { format: "f", blood_version: "v", std: "s", packages: [held] }
+        let from_record = cone_upgrade(dir, prior, lock, .Some(recorded.clone()), made, .Some(hasher.clone()))
+        assert from_record[0u64].cannot == "" && cone_upgrade_text(from_record).contains("own code or a callee's:\n    p.a\n")
+        let other = ConeHasher { std_id: "t", ..hasher }
+        assert cone_upgrade(dir, prior, lock, .Some(recorded), made, .Some(other))[0u64].comparison is .None
+        assert cone_upgrade(dir, prior, lock, .None, [], .None)[0u64].cannot == "this compiler or its standard library can't be identified"
+        assert cone_upgrade(dir, prior, prior, .None, [], .None).len() == 0u64
+    }
+}

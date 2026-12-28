@@ -1,0 +1,241 @@
+/// What a package command changed in the functions of the packages it moved, put to
+/// `blood.cone.compare`.
+///
+/// Both versions are hashed from their sources, the old one out of the package cache, so both are
+/// read by the same compiler and standard library and what each function calls can be named. When
+/// the old sources are not there, what the sidecar recorded of them stands in, if its hashes can be
+/// compared with these; it holds no calls, so it can't tell a function's own edit from a callee's.
+namespace blood.drive;
+
+/// Why a version that was never fetched here, and was never recorded, can't be compared.
+priv const CONE_UNCACHED: str = "it isn't in this machine's package cache"
+
+/// One moved package. `cannot` says why nothing was compared; without it `comparison` holds what
+/// differs, `linked_c_changed` whether the C the package links does, and `linked_c_unknown` why
+/// that can't be said.
+@derive(std.Json)
+priv struct ConeUpgrade {
+    name: str
+    old_version: str
+    new_version: str
+    old_rev: str
+    new_rev: str
+    cannot: str = ""
+    comparison: Option<blood.cone.Comparison> = .None
+    linked_c_changed: bool = false
+    linked_c_unknown: str = ""
+}
+
+/// Each package `lock` pins to other trees than `prior` did, as it was and as it is. A package
+/// whose dependency moved runs other code even when its own files are the same.
+priv fn cone_moved(prior: blood.drive_core.PackageLock, lock: blood.drive_core.PackageLock) -> Vec<(blood.drive_core.LockedDep, blood.drive_core.LockedDep)> {
+    let held = Map.new<str, u64>()
+    for i in 0..prior.deps.len() { held.insert_str_view(prior.deps[i].name, i) }
+    let out: Vec<(blood.drive_core.LockedDep, blood.drive_core.LockedDep)> = []
+    for d in lock.deps {
+        let .Some(i) = held.get_cloned(d.name) else { continue }
+        let was = prior.deps[i]
+        if was.hash != d.hash || blood.drive_core.cone_lock_deps_hash(prior, d.name) != blood.drive_core.cone_lock_deps_hash(lock, d.name) {
+            out.push((was.clone(), d.clone()))
+        }
+    }
+    out
+}
+
+/// The entry of `cones` for `d`, when its hashes can be compared with `hasher`'s.
+priv fn cone_recorded(
+    cones: Option<blood.drive_core.ConeLock>,
+    lock: blood.drive_core.PackageLock,
+    d: blood.drive_core.LockedDep,
+    hasher: ConeHasher,
+) -> Option<blood.drive_core.ConeLockPackage> {
+    let .Some(held) = cones else { return .None }
+    if !cone_record_comparable(held, hasher) { return .None }
+    blood.drive_core.cone_lock_entry(held, lock, d)
+}
+
+/// Compare every package that moved between `prior` and `lock`. `recorded` is the sidecar from
+/// before the command and `made` the packages just hashed for `lock`; the rest are hashed here.
+priv fn cone_upgrade(
+    ws_root: str,
+    prior: blood.drive_core.PackageLock,
+    lock: blood.drive_core.PackageLock,
+    recorded: Option<blood.drive_core.ConeLock>,
+    made: Vec<ConeHashed>,
+    hasher: Option<ConeHasher>,
+) -> Vec<ConeUpgrade> needs { std.os.Libc } {
+    let moved = cone_moved(prior, lock)
+    if moved.len() == 0u64 { return [] }
+    let .Some(found) = hasher else {
+        return [ConeUpgrade { cannot: "this compiler or its standard library can't be identified", ..cone_upgrade_of(was, now) } for (was, now) in moved]
+    }
+    let before = Map.new<str, ConeHashed>()
+    let after = Map.new<str, ConeHashed>()
+    let hash_after: Vec<str> = []
+    for (_, now) in moved {
+        let current = for p in made { if p.entry.name == now.name && p.entry.hash == now.hash { break Option.Some(p.clone()) } } else { .None }
+        match current {
+            .Some(hashed) => after.insert(now.name.clone(), hashed)
+            .None => hash_after.push(now.name.clone())
+        }
+    }
+    // Nothing here fetches an old tree, and the reason a child would give for its absence says to
+    // run `blood pkg fetch`, which would not bring it back.
+    let cache: str = (try pkg_cli_readonly_cache(ws_root, prior)).ok() ?? ""
+    let cached: Vec<str> = []
+    for (was, _) in moved {
+        if cache == "" || pkg_cli_offline_manifest(cache, was.hash) is .Some(_) { cached.push(was.name.clone()) }
+    }
+    for p in cone_record_hash(ws_root, prior, cached, found, "the previous version of ") { before.insert(p.entry.name.clone(), p.clone()) }
+    for p in cone_record_hash(ws_root, lock, hash_after, found, "") { after.insert(p.entry.name.clone(), p.clone()) }
+    let out: Vec<ConeUpgrade> = []
+    for (was, now) in moved {
+        let .Some(new) = after.get_cloned(now.name) else { continue }
+        let old: ConeHashed = match before.get_cloned(was.name) {
+            .Some(hashed) => if hashed.entry.not_hashed == "" { hashed.clone() } else {
+                match cone_recorded(recorded, prior, was, found) {
+                    .Some(entry) => ConeHashed { entry }
+                    .None => hashed.clone()
+                }
+            }
+            .None => match cone_recorded(recorded, prior, was, found) {
+                .Some(entry) => ConeHashed { entry }
+                .None => ConeHashed { entry: blood.drive_core.ConeLockPackage { name: was.name.clone(), hash: was.hash.clone(), not_hashed: CONE_UNCACHED } }
+            }
+        }
+        out.push(cone_compare_entries(cone_upgrade_of(was, now), old, new))
+    }
+    out
+}
+
+priv fn cone_upgrade_of(was: blood.drive_core.LockedDep, now: blood.drive_core.LockedDep) -> ConeUpgrade {
+    ConeUpgrade {
+        name: now.name.clone(),
+        old_version: was.version.clone(),
+        new_version: now.version.clone(),
+        old_rev: pkg_cli_short_rev(was.rev),
+        new_rev: pkg_cli_short_rev(now.rev),
+    }
+}
+
+/// `out` with what differs between `old` and `new`, or why that can't be said.
+priv fn cone_compare_entries(move out: ConeUpgrade, old: ConeHashed, new: ConeHashed) -> ConeUpgrade {
+    let was = old.entry
+    let now = new.entry
+    if was.not_hashed == CONE_UNCACHED { out.cannot = "the previous version isn't in this machine's package cache"; return out }
+    if was.not_hashed != "" { out.cannot = "this compiler can't hash the previous version: ${was.not_hashed}"; return out }
+    if now.not_hashed != "" { out.cannot = "this compiler can't hash the new version: ${now.not_hashed}"; return out }
+    out.comparison = .Some(blood.cone.compare(
+        [cone_read_function(f, old.details) for f in was.functions],
+        [cone_read_function(f, new.details) for f in now.functions],
+    ))
+    if was.linked_c_why != "" || now.linked_c_why != "" {
+        out.linked_c_unknown = if now.linked_c_why != "" { now.linked_c_why.clone() } else { was.linked_c_why.clone() }
+    } else {
+        out.linked_c_changed = was.linked_c != now.linked_c
+    }
+    out
+}
+
+/// What the record `f` says, as the comparison takes it, with its detail from `details` when the
+/// sources were read. `def` leaves out linked C, which is compared for the whole package, so there
+/// is nothing beside one function to tell apart: every hashed one has the same `def_linked`.
+priv fn cone_read_function(f: blood.drive_core.ConeLockFn, details: Map<str, blood.cone.Detail>) -> blood.cone.Function {
+    let out = blood.cone.Function { name: f.name.clone(), note: f.why.clone() }
+    if f.def == "" { return out }
+    out.def = cone_read_hash(f.def)
+    out.def_linked = .Some(blood.zero_hash())
+    out.def_detail = details.get_cloned(f.name)
+    if out.def is .None { out.note = "its recorded hash can't be read" }
+    out
+}
+
+/// The digest in a `def1:` value.
+priv fn cone_read_hash(def: str) -> Option<blood.Hash> {
+    if !def.starts_with(blood.cone.DEF_PREFIX) { return .None }
+    (try blood.Hash.from_hex(def[blood.cone.DEF_PREFIX.len()..def.len()])).ok()
+}
+
+priv fn cone_upgrade_heading(u: ConeUpgrade) -> str {
+    let versions = if u.old_version != u.new_version { "${u.old_version} -> ${u.new_version}" }
+        else if u.old_rev != u.new_rev { "${u.old_rev} -> ${u.new_rev}" }
+        else { "its own files are the same; a dependency moved" }
+    "${u.name} ($versions)"
+}
+
+/// The report as text: one block for each moved package.
+priv fn cone_upgrade_text(upgrades: Vec<ConeUpgrade>) -> str {
+    let out = ""
+    for u in upgrades {
+        out.push("functions of ${cone_upgrade_heading(u)}:\n")
+        let .Some(c) = u.comparison.clone() else {
+            out.push("  can't compare: ${u.cannot}\n")
+            continue
+        }
+        for line in cone_upgrade_sections(c).split("\n") { if line != "" { out.push("  $line\n") } }
+        if u.linked_c_changed { out.push("  the C this package links changed\n") }
+        if u.linked_c_unknown != "" { out.push("  can't tell whether the C this package links changed: ${u.linked_c_unknown}\n") }
+        let untold = c.unknown.len()
+        if c.changed.len() + c.added.len() + c.removed.len() + c.renamed.len() != 0u64 {
+            let rest = if untold == 0u64 { "" } else { ", $untold can't be told" }
+            out.push("  ${c.changed.len()} changed, ${c.added.len()} added, ${c.removed.len()} removed, ${c.renamed.len()} renamed, ${c.unchanged} unchanged$rest\n")
+        } else if untold == 0u64 {
+            out.push("  no function changed (${c.unchanged} compared)\n")
+        } else {
+            out.push("  no function changed in the ${c.unchanged} compared; $untold can't be told\n")
+        }
+    }
+    out
+}
+
+/// What differs, under the headings `blood cone --compare` uses. A comparison of definition hashes
+/// alone has no `edited` or `linked` entries.
+priv fn cone_upgrade_sections(c: blood.cone.Comparison) -> str {
+    let own: Vec<str> = []
+    let through: Vec<str> = []
+    let either: Vec<str> = []
+    for change in c.changed {
+        let called = std.text.join(change.through, ", ")
+        match change.own {
+            .Some(true) => own.push(if called == "" { change.name.clone() } else { "${change.name} (and through $called)" })
+            .Some(false) => through.push("${change.name} (through $called)")
+            .None => either.push(change.name.clone())
+        }
+    }
+    let out = ""
+    cone_section(mut out, "changed, own code", own)
+    cone_section(mut out, "changed, only through what they call", through)
+    cone_section(mut out, "changed, own code or a callee's", either)
+    cone_section(mut out, "renamed", ["${std.text.join(r.from, ", ")} -> ${std.text.join(r.to, ", ")}" for r in c.renamed])
+    cone_section(mut out, "added", [cone_entry_line(e) for e in c.added])
+    cone_section(mut out, "removed", [cone_entry_line(e) for e in c.removed])
+    cone_section(mut out, "can't tell", [cone_entry_line(e) for e in c.unknown])
+    out
+}
+
+/// `out` followed by the report: in its text, or as `functions` in its JSON.
+priv fn cone_upgrade_attach(move out: blood.diag.Rendered, upgrades: Vec<ConeUpgrade>, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if upgrades.len() == 0u64 { return out }
+    if fmt is .Json {
+        let body = out.text.trim()
+        if !body.ends_with("}") { return out }
+        return blood.diag.Rendered { text: "${body[0u64..body.len() - 1u64]},\"functions\":${std.json.encode(upgrades)}}\n", code: out.code }
+    }
+    let report = cone_upgrade_text(upgrades)
+    let compact: Option<str> = match out.compact_text { .Some(text) => .Some("$text$report"), .None => .None }
+    blood.diag.Rendered { text: "${out.text}$report", code: out.code, compact_text: compact }
+}
+
+/// `blood pkg update --dry-run`: the report for the lock the command would write. Nothing in the
+/// workspace is written.
+priv fn cone_upgrade_dry_run(
+    ws_root: str,
+    prior: blood.drive_core.PackageLock,
+    lock: blood.drive_core.PackageLock,
+    move out: blood.diag.Rendered,
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    if cone_moved(prior, lock).len() == 0u64 { return out }
+    let upgrades = cone_upgrade(ws_root, prior, lock, cone_record_read(ws_root), [], cone_record_hasher(ws_root, ""))
+    cone_upgrade_attach(out, upgrades, fmt)
+}
