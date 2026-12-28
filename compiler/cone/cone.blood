@@ -247,12 +247,49 @@ priv fn body_of(lu: blood.link.LinkUnit) -> blood.Hash fails { Gap } {
     seal(out)
 }
 
+/// What a unit's body is remembered under: the digest closing the program already made of it,
+/// which is slow to make again for every root.
+priv fn body_key(cu: blood.query.FinalUnit) -> blood.Hash {
+    if cu.content_digest.eq(blood.zero_hash()) { blood.query.raw_unit_content_digest(cu.unit.unit) } else { cu.content_digest }
+}
+
+priv const BODY_CHUNK: u64 = 32
+
+priv fn try_body(lu: blood.link.LinkUnit) -> Option<blood.Hash> {
+    try { .Some(body_of(lu)?) } catch { Gap { .. } => .None }
+}
+
+/// Read the bodies `memo` lacks on every core, before the walk asks for them one at a time. Each
+/// is read from its own unit alone, so the number of cores changes only the time. A body that
+/// can't be read is left out, for `read_unit` to refuse if the roots reach it.
+priv fn read_bodies(prog: blood.query.ClosedBundle, mut memo: Memo) {
+    let wanted: Vec<(blood.Hash, u64)> = []
+    for i in 0..prog.units.len() {
+        let key = body_key(prog.units[i])
+        if memo.bodies.lookup(key) is .None { wanted.push((key, i)) }
+    }
+    if wanted.len() <= BODY_CHUNK { return }
+    let starts: Vec<u64> = [c * BODY_CHUNK for c in 0..(wanted.len() + BODY_CHUNK - 1) / BODY_CHUNK]
+    let read: Vec<Vec<Option<blood.Hash>>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(starts.view_of(), |lo: u64| -> Vec<Option<blood.Hash>> {
+            [try_body(prog.units[wanted[k].1].unit) for k in lo..std.num.min<u64>(lo + BODY_CHUNK, wanted.len())]
+        })
+    }
+    let k: u64 = 0
+    for part in read {
+        for body in part {
+            if body is .Some(b) { memo.bodies.insert(wanted[k].0, b) }
+            k += 1
+        }
+    }
+}
+
 priv fn Graph.read_unit(mut g: Graph, prog: blood.query.ClosedBundle, ix: Index, mut memo: Memo, i: u64) fails { Gap } {
     let lu = prog.units[i].unit
     if lu.refs.len() != lu.unit.refs.len() { fail Gap { reason: "a unit's references are malformed" } }
     let out = start(.Unit)
     bind.Pack.pack(lu.unit.forwarded_caps, mut out.items)
-    let key = blood.query.raw_unit_content_digest(lu.unit)
+    let key = body_key(prog.units[i])
     let body = match memo.bodies.lookup(key) {
         .Some(known) => known
         .None => { let read = body_of(lu)?; memo.bodies.insert(key, read); read }
@@ -446,6 +483,7 @@ pub fn cones_of(prog: blood.query.ClosedBundle, roots: Vec<u64>, mut memo: Memo)
     }
     for r in prog.runtime { all.push(r.unit_index) }
     for r in all { if r >= prog.units.len() { fail Gap { reason: "a root is not in the program" } } }
+    read_bodies(prog, mut memo)
     let g = graph_of(prog, all, mut memo)?
     let done = solve(g)
     let by_unit = Map.with_capacity<u64, blood.Hash>(g.place.len())
