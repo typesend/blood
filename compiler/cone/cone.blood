@@ -7,7 +7,8 @@
 ///
 /// Names stay out. A cone depends on what code does, not on what it is called: symbols,
 /// lineages, definition hashes, file paths, field names and variant names never enter the bytes.
-/// A string the program can observe (a `Show` label, a JSON key) is code, so it does.
+/// A string the program can observe (a `Show` label, a JSON key) is code, so it does. So is the name
+/// of an error a function can fail with, which an uncaught failure prints.
 ///
 /// Mutually recursive code has no first hash to start from. Each cycle is split into classes of
 /// members that behave alike (partition refinement), and a member's cone names its class in that
@@ -18,7 +19,9 @@ namespace blood.cone;
 priv const CONE_DOMAIN: str = "blood.cone.v1"
 
 /// Printed before the hex digest, so a stored cone says which rules made it.
-pub const CONE_PREFIX: str = "cone1:"
+pub const RUN_PREFIX: str = "run1:"
+/// The same for the hash of the code alone, without the runtime or linked C.
+pub const CODE_PREFIX: str = "code1:"
 
 /// A program this module refuses to identify, and why.
 pub struct Gap { pub reason: str }
@@ -523,7 +526,7 @@ pub fn Cones.code(c: Cones, i: u64) -> Option<blood.Hash> { c.by_unit.lookup(i) 
 
 /// The identity of running unit `i`: its code, the runtime it is linked with, the exported
 /// functions C may call back, and `native`, the digest of the C inputs it links (`None` without
-/// any). This is what `cone1:` names.
+/// any). This is what `run1:` names.
 pub fn Cones.root(c: Cones, prog: blood.query.ClosedBundle, i: u64, native: Option<blood.Hash>) -> blood.Hash fails { Gap } {
     sealed_root(c, prog, i, c.code(i) ?? fail Gap { reason: "the root is not in the program" }, native)?
 }
@@ -555,5 +558,8 @@ priv fn sealed_root(c: Cones, prog: blood.query.ClosedBundle, i: u64, code: bloo
     seal(out)
 }
 
-/// `cone1:<64 hex digits>`.
-pub fn text(h: blood.Hash) -> str { "$CONE_PREFIX${h.hex()}" }
+/// `run1:<64 hex digits>`.
+pub fn run_text(h: blood.Hash) -> str { "$RUN_PREFIX${h.hex()}" }
+
+/// `code1:<64 hex digits>`, for [[Cones.code]].
+pub fn code_text(h: blood.Hash) -> str { "$CODE_PREFIX${h.hex()}" }

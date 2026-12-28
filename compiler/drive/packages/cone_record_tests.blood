@@ -1,6 +1,6 @@
 /// Tests for `cone_record.blood`: what gets recorded, what is kept, what is left alone, and that
 /// `package.lock` is never touched. The compiler it runs as a child is stood in for by a script,
-/// which answers as `blood cone --json` does and notes what it was asked.
+/// which answers as `blood hash --json` does and notes what it was asked.
 namespace blood.drive;
 
 /// Each name asked for gets one function with a hash and one without, and linked C. Asking for
@@ -23,7 +23,7 @@ for n in "$$@"; do
   surface="$$surface$$sep{\\"pkg\\":\\"$$n\\",\\"function\\":{\\"name\\":\\"$$n.f\\",\\"def\\":\\"def1:$$n\\"}},{\\"pkg\\":\\"$$n\\",\\"function\\":{\\"name\\":\\"$$n.g\\",\\"why\\":\\"generic\\"}}"
   sep=,
 done
-echo "{\\"schema_version\\":1,\\"ok\\":true,\\"cones\\":[],\\"skipped\\":[],\\"surface\\":[$$surface],\\"linked_c\\":[$$c]}"
+echo "{\\"schema_version\\":1,\\"ok\\":true,\\"hashes\\":[],\\"skipped\\":[],\\"surface\\":[$$surface],\\"linked_c\\":[$$c]}"
 """
 
 priv fn cr_dep(name: str, c: str, deps: Vec<str> = []) -> blood.drive_core.LockedDep {

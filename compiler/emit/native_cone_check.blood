@@ -20,7 +20,7 @@ priv const NATIVE_CONE_CLOCK: str = "blood_cone_clock"
 priv fn native_cone_check(mut disk: blood.drive_core.Disk, link: NativeLinkSpec, files: Vec<StagedFile>) needs { std.os.Libc } fails { EmitFault } {
     for f in link.inputs.ld_flags {
         if f.starts_with("-L") && !native_cone_is_host("${f[2u64..f.len()]}/", link.c_sources) {
-            native_cone_refuse(f, "the cone only hashes libraries found through `lib_dirs`")?
+            native_cone_refuse(f, "the hash only covers libraries found through `lib_dirs`")?
         }
     }
     if link.c_sources.len() == 0 { return () }
@@ -93,7 +93,7 @@ priv fn native_cone_check(mut disk: blood.drive_core.Disk, link: NativeLinkSpec,
                 native_cone_refuse(s.path, "it uses `__DATE__`, `__TIME__` or `__TIMESTAMP__`, so it differs between builds")?
             }
             if native_cone_has(text, "\n#pragma comment") {
-                native_cone_refuse(s.path, "`#pragma comment` can link a library the cone does not hash; name it in `libs`")?
+                native_cone_refuse(s.path, "`#pragma comment` can link a library the hash does not cover; name it in `libs`")?
             }
             let dep = std.text.from_utf8_lossy(native_cone_read(mut disk, "$dir/$k.d")?.view_of())
             let .Some(deps) = np_parse_depfile_strict_deps(dep, "") else {
@@ -107,7 +107,7 @@ priv fn native_cone_check(mut disk: blood.drive_core.Disk, link: NativeLinkSpec,
                     if have == digest && (p == tail || p.ends_with("/$tail")) { break true }
                 } else { false }
                 if !walked {
-                    native_cone_refuse(s.path, "it reads `$p`, which the cone's walk did not follow (a computed or unusual `#include` or `#embed`, or `__has_include`)")?
+                    native_cone_refuse(s.path, "it reads `$p`, which the hash does not follow (a computed or unusual `#include` or `#embed`, or `__has_include`)")?
                 }
             }
         }
@@ -120,7 +120,7 @@ priv fn native_cone_check_lib(path: str, bytes: Vec<u8>) fails { EmitFault } {
     let text = !path.ends_with(".tbd") && !bytes.view_of().starts_with(std.bytes.of_str("!<arch>\n"))
         && std.bytes.find(bytes.view_of(), 0u64, bytes.len(), [0u8]) == bytes.len()
     if text || bytes.view_of().starts_with(std.bytes.of_str("!<thin>\n")) {
-        native_cone_refuse(path, "it is a linker script or a thin archive, which names files the cone does not hash")?
+        native_cone_refuse(path, "it is a linker script or a thin archive, which names files the hash does not cover")?
     }
 }
 

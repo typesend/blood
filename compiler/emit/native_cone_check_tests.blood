@@ -66,7 +66,7 @@ test "inline assembly that reads a file is refused, wherever it is written" {
 
 /// The refusal for `file` of package `name`, which only Clang found.
 priv fn nct_missed(root: str, name: str, file: str) -> str {
-    "m.c: it reads `$root/$name/$file`, which the cone's walk did not follow (a computed or unusual `#include` or `#embed`, or `__has_include`)"
+    "m.c: it reads `$root/$name/$file`, which the hash does not follow (a computed or unusual `#include` or `#embed`, or `__has_include`)"
 }
 
 test "a file Clang opens that the walk does not follow is refused" {
@@ -101,22 +101,22 @@ test "clock macros, __FILE__ and pragma comment are refused" {
         npt_write("$root/w.c", "const char *f = WHERE;\n")?
         let defined = NativeLinkSpec { c_sources: ["$root/w.c"], c_flags: ["-DWHERE=__FILE__"] }
         assert nct_answer(mut disk, root, defined)? == "w.c: the flag `-DWHERE=__FILE__` names a path that differs between checkouts"
-        assert nct_c(mut disk, root, "lib", "_Pragma(\"comment(lib, \\\"z\\\")\")\nint x;", [])? == "m.c: `#pragma comment` can link a library the cone does not hash; name it in `libs`"
+        assert nct_c(mut disk, root, "lib", "_Pragma(\"comment(lib, \\\"z\\\")\")\nint x;", [])? == "m.c: `#pragma comment` can link a library the hash does not cover; name it in `libs`"
     }
 }
 
-test "a library the cone would not hash is refused" {
+test "a library the hash would not cover is refused" {
     provide { std.os.Libc } {
         let root = npt_scratch()?
         defer { std.os.remove_all(root) ?? () }
         let disk = blood.drive_core.system_disk()
         let via_flag = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: ["z"], ld_flags: ["-Lvendor"] } }
-        assert nct_answer(mut disk, root, via_flag)? == "-Lvendor: the cone only hashes libraries found through `lib_dirs`"
+        assert nct_answer(mut disk, root, via_flag)? == "-Lvendor: the hash only covers libraries found through `lib_dirs`"
         let host = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: ["z"], ld_flags: ["-L/usr/local/lib"] } }
         assert nct_answer(mut disk, root, host)? == "hashed"
         npt_write("$root/libz.a", "INPUT(libother.a)\n")?
         let script = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: ["z"], lib_dirs: [root.clone()] } }
-        let refused = "libz.a: it is a linker script or a thin archive, which names files the cone does not hash"
+        let refused = "libz.a: it is a linker script or a thin archive, which names files the hash does not cover"
         assert nct_answer(mut disk, root, script)? == refused
         npt_write("$root/libz.a", "!<thin>\n")?
         assert nct_answer(mut disk, root, script)? == refused

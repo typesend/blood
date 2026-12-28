@@ -1,4 +1,4 @@
-/// `blood cone --compare` over small git checkouts: what it lists, how it exits, and that it
+/// `blood hash --compare` over small git checkouts: what it lists, how it exits, and that it
 /// leaves the checkout alone.
 namespace blood.drive;
 
@@ -38,7 +38,7 @@ priv fn cmp_at(root: str, db: str, base: str, target: str, format: blood.diag.Re
     let lib = QueryStd {}
     let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 1, c: 1, d: 77 }, "")?
     let req = ConeRequest { targets: [target.clone()], compare: .Some(base.clone()) }
-    let inv = CliInvocation { format, ..b2b_inv(db, .Cone { req: req.clone() }) }
+    let inv = CliInvocation { format, ..b2b_inv(db, .Hash { req: req.clone() }) }
     exec_cone(inv, root, mut lib, id, req, mut prof)?
 }
 
@@ -284,7 +284,7 @@ test "a comparison that can't be made says why, exits 2 and leaves the checkout 
         let before = cmp_state(root)
         let broken = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
         std.r#test.assert_msg(broken.code == 2, broken.text)
-        assert broken.text.starts_with("cone: nothing compared: the working tree does not compile\n")
+        assert broken.text.starts_with("hash: nothing compared: the working tree does not compile\n")
         assert cmp_state(root) == before
 
         cmp_commit(root)
@@ -292,7 +292,7 @@ test "a comparison that can't be made says why, exits 2 and leaves the checkout 
         let after = cmp_state(root)
         let old = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
         std.r#test.assert_msg(old.code == 2, old.text)
-        assert old.text.starts_with("cone: nothing compared: HEAD (")
+        assert old.text.starts_with("hash: nothing compared: HEAD (")
         assert old.text.contains(") does not compile\n") && old.text.contains("type_mismatch")
         assert cmp_state(root) == after
 
@@ -327,7 +327,7 @@ test "a change is reported whatever store was named, and that store is not read"
         let lib = QueryStd {}
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 1, c: 1, d: 77 }, "")?
         let req = ConeRequest { targets: ["app"], compare: .Some("HEAD") }
-        let inv = CliInvocation { db_explicit: true, branch: "other", branch_explicit: true, ..b2b_inv("$dir/named", .Cone { req: req.clone() }) }
+        let inv = CliInvocation { db_explicit: true, branch: "other", branch_explicit: true, ..b2b_inv("$dir/named", .Hash { req: req.clone() }) }
         let out = exec_cone(inv, root, mut lib, id, req, mut prof)?
         std.r#test.assert_msg(out.code == 1, out.text)
         assert out.text.starts_with("changed, own code:\n  app.area\n")
@@ -373,7 +373,7 @@ test "code that checks but cannot be compiled is said to be that" {
         b2b_put(root, "lib.blood", cmp_sub(source, "deep<T>(move t, n - 1)", "deep<W<T>>(W { v: move t }, n - 1)"))
         let out = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
         std.r#test.assert_msg(out.code == 2, out.text)
-        std.r#test.assert_msg(out.text.starts_with("cone: nothing compared: the working tree does not compile (`blood check` may still pass it)\n[lower] "), out.text)
+        std.r#test.assert_msg(out.text.starts_with("hash: nothing compared: the working tree does not compile (`blood check` may still pass it)\n[lower] "), out.text)
 
         // Equal definitions answer without compiling, so what is left alone is never compiled.
         cmp_commit(root)
@@ -474,13 +474,13 @@ test "a derived function that lists services is unchanged after a used store's h
     }
 }
 
-test "drive cli: cone --compare takes a ref, and its reports are not failures" {
-    let parsed = parse_args(["cone", "--compare", "HEAD~1", "app"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Tty)?
-    assert parsed.cmd is Command.Cone { req } && req.compare == .Some("HEAD~1")
+test "drive cli: hash --compare takes a ref, and its reports are not failures" {
+    let parsed = parse_args(["hash", "--compare", "HEAD~1", "app"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Tty)?
+    assert parsed.cmd is Command.Hash { req } && req.compare == .Some("HEAD~1")
     assert cli_exit_is_non_error(parsed.cmd, 1u8) && cli_exit_is_non_error(parsed.cmd, 3u8) && !cli_exit_is_non_error(parsed.cmd, 2u8)
-    let plain = parse_args(["cone", "app"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Tty)?
-    assert plain.cmd is Command.Cone { req } && req.compare is .None
+    let plain = parse_args(["hash", "app"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Tty)?
+    assert plain.cmd is Command.Hash { req } && req.compare is .None
     assert !cli_exit_is_non_error(plain.cmd, 1u8)
-    assert (try parse_args(["cone", "--compare=", "app"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Tty)) is Result.Err
-    assert (try parse_args(["cone", "app", "--compare"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Tty)) is Result.Err
+    assert (try parse_args(["hash", "--compare=", "app"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Tty)) is Result.Err
+    assert (try parse_args(["hash", "app", "--compare"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Tty)) is Result.Err
 }

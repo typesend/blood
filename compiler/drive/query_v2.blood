@@ -33,7 +33,7 @@ pub fn query_v2_validate(inv: CliInvocation) -> QueryAdmission {
         Command.Lint { .. } => QueryAdmission.Admitted
         Command.Bench { req: _ } => QueryAdmission.Admitted
         Command.Profile { req: _ } => QueryAdmission.Admitted
-        .Cone { .. } => .Admitted
+        .Hash { .. } => .Admitted
         // `test` is routed to `dispatch_test_plan_k2`; `NoStore` verbs are handled before
         // `query_v2_validate` is called.
         .Test | .New | .BuildStdStore | .Run | .Pkg | .Guide
@@ -906,7 +906,7 @@ pub fn dispatch_query_v2(inv: CliInvocation, identity: blood.emit.BinaryIdentity
         Command.Lint { .. } => return dispatch_lint_v2(inv, identity, mut prof)
         Command.Bench { .. } => return dispatch_bench_v2(inv, identity, mut prof)
         Command.Profile { .. } => return dispatch_profile_v2(inv, identity, mut prof)
-        .Cone { req } => return dispatch_cone(inv, req, identity, mut prof)
+        .Hash { req } => return dispatch_cone(inv, req, identity, mut prof)
         _ => ()
     }
     let disk = blood.drive_core.system_disk()

@@ -1359,8 +1359,8 @@ priv fn is_query_routed_verb(verb: str) -> bool {
 
 priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
     if verb == "load" { return ["load", flag.clone(), "."] }
-    if verb == "cone" && flag == "--binary" { return ["cone", "--binary", "app"] }
-    if verb == "cone" && flag == "--defs" { return ["cone", "--defs", "app.main"] }
+    if verb == "hash" && flag == "--binary" { return ["hash", "--binary", "app"] }
+    if verb == "hash" && flag == "--defs" { return ["hash", "--defs", "app.main"] }
     if verb == "lint" {
         if flag == "--dry-run" { return ["lint", "--fix", "--dry-run"] }
         if flag == "--entry" { return ["lint", "--dead", "--entry", "app.main"] }
@@ -1463,7 +1463,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         if flag == "--target" { return ["run", "--target", "x86_64-unknown-linux-gnu"] }
         return ["run", flag.clone()]
     }
-    if verb == "cone" { return ["cone", "--compare", "HEAD", "app.main"] }
+    if verb == "hash" { return ["hash", "--compare", "HEAD", "app.main"] }
     [verb.clone(), flag.clone()]
 }
 
@@ -1488,7 +1488,7 @@ priv fn base_argv_for_verb(verb: str) -> Vec<str> {
     if verb == "build" { return ["build", "app.main", "-o", "out"] }
     if verb == "run" { return ["run"] }
     if verb == "profile" { return ["profile", "app.main"] }
-    if verb == "cone" { return ["cone", "app.main"] }
+    if verb == "hash" { return ["hash", "app.main"] }
     if verb == "map" { return ["map"] }
     if verb == "guide" { return ["guide"] }
     if verb == "rewrite" { return ["rewrite", "--pass", "namespace-semicolon"] }
@@ -3367,7 +3367,7 @@ test "cli_parse: --read-only-store is accepted on the 12 store verbs and indepen
         ("build", ["build", "app.main"]),
         ("run", ["run", "app.main"]),
         ("profile", ["profile", "app.main"]),
-        ("cone", ["cone", "app.main"]),
+        ("hash", ["hash", "app.main"]),
         ("map", ["map"]),
     ]
     let count: u64 = 0

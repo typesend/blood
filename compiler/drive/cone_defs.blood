@@ -1,6 +1,6 @@
 /// `def1:` hashes: read each definition, and every definition it names, from a check. Nothing is
-/// compiled. `blood cone` gives one to each function and test, the only hash for those it cannot
-/// close (generic ones and ones whose caller supplies a layer). `blood cone --defs` gives one to
+/// compiled. `blood hash` gives one to each function and test, the only hash for those it cannot
+/// close (generic ones and ones whose caller supplies a layer). `blood hash --defs` gives one to
 /// every function, test, impl and layer, and compiles nothing.
 namespace blood.drive;
 
@@ -203,7 +203,7 @@ priv fn cone_def_rows(
         blood.cone.Gap { reason } => return .Err(cone_error("cone_gap", "no definition hash: $reason", fmt))
     }
     let row_of = Map.new<str, u64>()
-    for i in 0..report.cones.len() { row_of.insert_str_view(report.cones[i].name, i) }
+    for i in 0..report.hashes.len() { row_of.insert_str_view(report.hashes[i].name, i) }
     let gap = ""
     for d in defs {
         let label = cone_label(d.name)
@@ -217,13 +217,13 @@ priv fn cone_def_rows(
             .Ok(hash) => {
                 let text = blood.cone.def_text(hash)
                 details.insert(label.clone(), cone_def_detail(w, n, hashes))
-                if row_of.get_cloned(label) is .Some(i) { report.cones[i].def = text }
-                else { report.cones.push(ConeRow { name: label, kind: d.kind.clone(), def: text }) }
+                if row_of.get_cloned(label) is .Some(i) { report.hashes[i].def = text }
+                else { report.hashes.push(ConeRow { name: label, kind: d.kind.clone(), def: text }) }
             }
         }
     }
     // One definition without a hash must not cost the others. It is an error only when none has one.
-    if report.cones.len() == 0 && gap != "" { return .Err(cone_error("cone_gap", gap, fmt)) }
+    if report.hashes.len() == 0 && gap != "" { return .Err(cone_error("cone_gap", gap, fmt)) }
     .Ok(())
 }
 

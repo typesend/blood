@@ -2,7 +2,7 @@
 /// command. The command does its work first and writes `package.lock` as it always did; nothing
 /// here changes what it prints or its exit code, and every complaint is one line on stderr.
 ///
-/// Hashes come from `blood cone --defs`, run as a child in a scratch directory that declares one
+/// Hashes come from `blood hash --defs`, run as a child in a scratch directory that declares one
 /// locked package and what it depends on. The workspace's own code is never loaded, a package that
 /// doesn't check can't take the others with it, and a child that fails or hangs costs a note, not
 /// the command.
@@ -46,7 +46,7 @@ priv struct ConeHasher { exe: str, format: str, blood_version: str, std_id: str 
 /// The lock being recorded: the directory both files are in, and `package.lock`'s text as hashed.
 priv struct ConeSite { ws_root: str, lock_text: str }
 
-/// What a failed `blood cone --json` says about why.
+/// What a failed `blood hash --json` says about why.
 @derive(std.Json)
 priv struct ConeChildFailure { message: str = "", diagnostics: Vec<str> = [] }
 
@@ -345,7 +345,7 @@ fn cone_record_reason(text: str) -> str {
     "${out[0u64..cut]}..."
 }
 
-/// Run `blood cone` over the package `name`, with what it depends on beside it.
+/// Run `blood hash` over the package `name`, with what it depends on beside it.
 priv fn cone_record_run(ws_root: str, lock: blood.drive_core.PackageLock, name: str, hasher: ConeHasher) -> Result<ConeReport, str> needs { std.os.Libc } {
     let scratch: str = try { blood.drive_core.scratch_work_dir("blood-cone-lock")? } catch {
         blood.drive_core.IoFailed { .. } => return .Err("cannot create a scratch directory")
@@ -354,7 +354,7 @@ priv fn cone_record_run(ws_root: str, lock: blood.drive_core.PackageLock, name: 
     let why = cone_record_scratch(ws_root, scratch, cone_record_closure(lock, name))
     if why != "" { return .Err(why) }
     let cmd = std.sys.command(hasher.exe)
-    cmd.args = ["cone", "--defs", "--json", "--db", "$scratch/.blood/store", name.clone()]
+    cmd.args = ["hash", "--defs", "--json", "--db", "$scratch/.blood/store", name.clone()]
     cmd.cwd = scratch.clone()
     cmd.timeout_ns = CONE_RECORD_TIMEOUT_NS
     let ran: Option<std.sys.Output> = provide { std.sys.SystemProcess } { (try std.sys.Process.run_status(cmd)).ok() }
@@ -364,7 +364,7 @@ priv fn cone_record_run(ws_root: str, lock: blood.drive_core.PackageLock, name: 
     if ok {
         return match try std.json.decode<ConeReport>(out.stdout.trim()) {
             .Ok(report) => .Ok(report)
-            .Err(_) => .Err("`blood cone` printed something unreadable")
+            .Err(_) => .Err("`blood hash` printed something unreadable")
         }
     }
     let said: str = match try std.json.decode<ConeChildFailure>(out.stdout.trim()) {
@@ -372,7 +372,7 @@ priv fn cone_record_run(ws_root: str, lock: blood.drive_core.PackageLock, name: 
         .Err(_) => out.stderr.clone()
     }
     let reason = cone_record_reason(said)
-    .Err(if reason == "" { "`blood cone` failed" } else { reason })
+    .Err(if reason == "" { "`blood hash` failed" } else { reason })
 }
 
 /// The definitions of `names` that other packages can name, by label, each with its package.

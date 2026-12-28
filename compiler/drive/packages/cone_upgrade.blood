@@ -188,7 +188,7 @@ priv fn cone_upgrade_text(upgrades: Vec<ConeUpgrade>) -> str {
     out
 }
 
-/// What differs, under the headings `blood cone --compare` uses. A comparison of definition hashes
+/// What differs, under the headings `blood hash --compare` uses. A comparison of definition hashes
 /// alone has no `edited` or `linked` entries.
 priv fn cone_upgrade_sections(c: blood.cone.Comparison) -> str {
     let own: Vec<str> = []

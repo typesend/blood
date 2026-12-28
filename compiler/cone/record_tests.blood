@@ -1,9 +1,9 @@
 /// The record in a binary: what reading one accepts, and everything it refuses.
 namespace blood.cone;
 
-priv fn sample(cone: str) -> Record {
+priv fn sample(run: str) -> Record {
     Record {
-        cone: cone.clone(), code: if cone == "" { "" } else { "cone1:cc" }, why: "", entry: "app.main", compiler: "0.0.25", compiler_id: "ab12",
+        run: run.clone(), code: if run == "" { "" } else { "code1:cc" }, why: "", entry: "app.main", compiler: "0.0.25", compiler_id: "ab12",
         target: "arm64-apple-macosx", build: "--release", cc: "clang; flags -O3",
     }
 }
@@ -20,7 +20,7 @@ priv fn file_of(parts: [Vec<u8>]) -> Vec<u8> {
 
 priv fn found(file: Vec<u8>) -> str {
     match record_find(file.view_of()) {
-        .Found { record } => "found ${record.cone} ${record.entry}"
+        .Found { record } => "found ${record.run} ${record.entry}"
         .Missing => "missing"
         .Damaged => "damaged"
         .Newer { version } => "newer $version"
@@ -29,17 +29,17 @@ priv fn found(file: Vec<u8>) -> str {
 }
 
 test "a record is read back as it was written, and copies of it count once" {
-    let bytes = record_bytes(sample("cone1:aa"))
-    assert found(file_of([bytes.clone()])) == "found cone1:aa app.main"
-    assert found(file_of([bytes.clone(), bytes.clone()])) == "found cone1:aa app.main"
-    assert found(bytes) == "found cone1:aa app.main"
+    let bytes = record_bytes(sample("run1:aa"))
+    assert found(file_of([bytes.clone()])) == "found run1:aa app.main"
+    assert found(file_of([bytes.clone(), bytes.clone()])) == "found run1:aa app.main"
+    assert found(bytes) == "found run1:aa app.main"
 }
 
 test "a file without one intact claim is never read as a claim" {
     assert found([]) == "missing"
     assert found(std.bytes.of_str("just some text, long enough to be searched")) == "missing"
-    let bytes = record_bytes(sample("cone1:aa"))
-    assert found(file_of([bytes.clone(), record_bytes(sample("cone1:bb"))])) == "several"
+    let bytes = record_bytes(sample("run1:aa"))
+    assert found(file_of([bytes.clone(), record_bytes(sample("run1:bb"))])) == "several"
     // Cut anywhere after its start, or with any one byte changed, it is damaged or unseen.
     for keep in 16..bytes.len() {
         std.r#test.assert_msg(found(bytes.slice(0, keep)) == "damaged", "kept $keep")
@@ -66,16 +66,16 @@ test "a record from a later version is named as one, and a misshapen one is dama
     let none = Record { why: "a layout is missing", ..sample("") }
     assert found(record_bytes(none)) == "found  app.main"
     // The cone and the code come together or not at all.
-    assert found(record_bytes(Record { code: "", ..sample("cone1:aa") })) == "damaged"
-    assert found(record_bytes(Record { code: "cone1:cc", ..none.clone() })) == "damaged"
-    assert found(record_bytes(Record { why: "a layout is missing", ..sample("cone1:aa") })) == "damaged"
+    assert found(record_bytes(Record { code: "", ..sample("run1:aa") })) == "damaged"
+    assert found(record_bytes(Record { code: "code1:cc", ..none.clone() })) == "damaged"
+    assert found(record_bytes(Record { why: "a layout is missing", ..sample("run1:aa") })) == "damaged"
 }
 
 test "a value is kept to one line of printable ASCII" {
-    let odd = Record { entry: "a\n\u{1b}[31mb=c", ..sample("cone1:aa") }
-    assert found(record_bytes(odd)) == "found cone1:aa a??[31mb=c"
-    let long = Record { cc: "x".repeat(10000), ..sample("cone1:aa") }
-    assert found(record_bytes(long)) == "found cone1:aa app.main"
+    let odd = Record { entry: "a\n\u{1b}[31mb=c", ..sample("run1:aa") }
+    assert found(record_bytes(odd)) == "found run1:aa a??[31mb=c"
+    let long = Record { cc: "x".repeat(10000), ..sample("run1:aa") }
+    assert found(record_bytes(long)) == "found run1:aa app.main"
 }
 
 priv fn shape(bytes: Vec<u8>) -> FileShape { file_shape(bytes.view_of()) }

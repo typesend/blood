@@ -1,4 +1,4 @@
-/// `blood cone` over whole programs: renames keep a cone, behavior moves it, and C counts.
+/// `blood hash` over whole programs: renames keep a cone, behavior moves it, and C counts.
 namespace blood.drive;
 
 priv fn cone_at(root: str, db: str, target: str) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault } {
@@ -6,7 +6,7 @@ priv fn cone_at(root: str, db: str, target: str) -> blood.diag.Rendered needs { 
     let lib = QueryStd {}
     let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 1, c: 1, d: 77 }, "")?
     let req = ConeRequest { targets: [target.clone()] }
-    exec_cone(b2b_inv(db, .Cone { req: req.clone() }), root, mut lib, id, req, mut prof)?
+    exec_cone(b2b_inv(db, .Hash { req: req.clone() }), root, mut lib, id, req, mut prof)?
 }
 
 /// The cone of `app.go` when `src` is the whole program, or what was printed instead.
@@ -22,13 +22,13 @@ test "renaming locals, helpers, types and fields keeps a cone, and changing beha
         let dir = std.os.temp_dir(sse_tmp(), "cone-names")?
         defer { std.os.remove_all(dir) ?? () }
         let base = cone_of(dir, "struct P { x: u64, y: u64 }\npriv fn area(p: P) -> u64 { p.x * p.y }\npub fn go(n: u64) -> u64 { let p = P { x: n, y: 3 }; area(p) }\n")?
-        assert base.starts_with(blood.cone.CONE_PREFIX)
+        assert base.starts_with(blood.cone.RUN_PREFIX)
         let renamed = cone_of(dir, "struct Box { w: u64, h: u64 }\npriv fn size(b: Box) -> u64 { b.w * b.h }\npub fn go(k: u64) -> u64 { let b = Box { w: k, h: 3 }; size(b) }\n")?
         assert renamed == base
         let documented = cone_of(dir, "\n/// Two sides.\nstruct P { x: u64, y: u64 }\n\npub fn go(n: u64) -> u64 { let p = P { x: n, y: 3 }; area(p) }\n// moved below its caller\npriv fn area(p: P) -> u64 { p.x * p.y }\n")?
         assert documented == base
         let edited = cone_of(dir, "struct P { x: u64, y: u64 }\npriv fn area(p: P) -> u64 { p.x * p.x }\npub fn go(n: u64) -> u64 { let p = P { x: n, y: 3 }; area(p) }\n")?
-        assert edited.starts_with(blood.cone.CONE_PREFIX)
+        assert edited.starts_with(blood.cone.RUN_PREFIX)
         assert edited != base
     }
 }
@@ -44,7 +44,7 @@ test "editing a C source or a header it includes moves the cone" {
         b2b_put(root, "m.h", "#define M 1\n")
         let base = cone_at(root, "$dir/db", "app.main")?
         assert base.code == 0
-        assert base.text.starts_with(blood.cone.CONE_PREFIX)
+        assert base.text.starts_with(blood.cone.RUN_PREFIX)
         assert cone_at(root, "$dir/db", "app.main")?.text == base.text
         b2b_put(root, "m.h", "#define M 2\n")
         let header = cone_at(root, "$dir/db", "app.main")?
@@ -84,8 +84,8 @@ test "a function that quotes a definition is refused, and so is its caller" {
         b2b_put("$dir/app", "package.blood", "Package { name: \"app\" }\n")
         b2b_put("$dir/app", "lib.blood", "namespace app\npub fn yes() -> u64 { 1 }\npub fn see(s: std.meta.Schema) { let b = std.meta.builder(s); let _ = quote { yes() } }\npub fn go(s: std.meta.Schema) { see(s) }\npub fn plain() -> u64 { yes() }\n")
         let refused = cone_at(dir, "$dir/db", "app.go")?.text
-        assert refused.contains("has no cone: a function quotes a definition that the program names only by the store's id for it")
-        assert cone_at(dir, "$dir/db", "app.plain")?.text.starts_with(blood.cone.CONE_PREFIX)
+        assert refused.contains("has no run hash: a function quotes a definition that the program names only by the store's id for it")
+        assert cone_at(dir, "$dir/db", "app.plain")?.text.starts_with(blood.cone.RUN_PREFIX)
         // Asked for together, the ones that can be hashed are, and the others say why not.
         let all = cone_at(dir, "$dir/db", "app")?
         std.r#test.assert_msg(all.code == 0 && all.text.contains("  app.plain\n") && all.text.contains("  app.yes\n"), all.text)
@@ -139,7 +139,7 @@ test "with --defs the report lists what other packages can name, and what each c
         b2b_put("$dir/app", "lib_tests.blood", "namespace app\npub fn from_a_test_file() -> u64 { 1 }\ntest \"reads\" { let _ = seen() }\n")
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 1, c: 1, d: 77 }, "")?
         let req = ConeRequest { targets: ["app"], defs: true }
-        let inv = b2b_inv("$dir/db", .Cone { req: req.clone() })
+        let inv = b2b_inv("$dir/db", .Hash { req: req.clone() })
         inv.format = blood.diag.RenderFormat.Json
         let out = exec_cone(inv, "$dir/app", mut QueryStd {}, id, req, mut blood.drive_core.RunProfile.with_sink(.Off))?
         assert (if out.code == 0 { "" } else { out.text.clone() }) == ""

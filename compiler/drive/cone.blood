@@ -1,4 +1,4 @@
-/// `blood cone TARGET...`: the cone identity of functions, tests and entries, with the hash of
+/// `blood hash TARGET...`: the cone identity of functions, tests and entries, with the hash of
 /// each definition as written (see cone_defs.blood). A generic function, or one whose caller
 /// supplies a layer, has only the second. With `--defs` every function, test, impl and layer gets
 /// that one and nothing is compiled.
@@ -18,7 +18,7 @@ pub struct ConeRequest { pub targets: Vec<str>, pub compare: Option<str> = .None
 /// the C it links, so two functions with one `code` are the same function under two names. `def` is
 /// the hash of the definition as written. A row has all three, or `def` alone.
 @derive(std.Json)
-priv struct ConeRow { name: str, kind: str, cone: str = "", code: str = "", def: str = "" }
+priv struct ConeRow { name: str, kind: str, run: str = "", code: str = "", def: str = "" }
 
 /// A definition the target names that has no cone of its own, and why.
 @derive(std.Json)
@@ -28,7 +28,7 @@ priv struct ConeSkip { name: str, reason: str }
 priv struct ConeReport {
     schema_version: u64 = 1
     ok: bool = true
-    cones: Vec<ConeRow>
+    hashes: Vec<ConeRow>
     skipped: Vec<ConeSkip>
     /// With `--defs --json`, what the package lock sidecar records (packages/cone_record.blood).
     surface: Vec<ConeSurface> = []
@@ -42,20 +42,29 @@ priv struct ConeCandidate { priv name: blood_core.DefName, priv id: blood_core.D
 /// none, which only a comparison goes on from.
 priv struct ConeGroup { priv names: Vec<blood_core.DefName>, priv native: Option<blood.Hash>, priv unread: str = "" }
 
+/// How much of a hash a list shows: its prefix and twelve digits.
+priv const HASH_SHOWN: u64 = 17
+
 priv const CONE_NOT_CODE: str = "not a function or test"
 priv const CONE_INTRINSIC: str = "intrinsic: the compiler supplies its code"
 
 priv fn cone_error(kind: str, message: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
-    qv2_b2b_refusal("cone", kind, message, fmt)
+    qv2_b2b_refusal("hash", kind, message, fmt)
 }
 
 priv fn cone_label(name: blood_core.DefName) -> str { blood.declared_join(name.ns, name.label) }
 
 priv fn cone_render(report: ConeReport, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
     if fmt is .Json { return blood.diag.Rendered.json(report, 0) }
+    // One row is there to be copied, so it is whole. A list is there to be read. Whatever a program
+    // reads or a file keeps is always whole.
+    let width: u64 = if report.hashes.len() + report.skipped.len() == 1 { 69 } else { HASH_SHOWN }
     let out = ""
-    for row in report.cones { out.push("${if row.cone == "" { row.def } else { row.cone }}  ${row.name}\n") }
-    for skip in report.skipped { out.push("${"-".repeat(70)}  ${skip.name} (${skip.reason})\n") }
+    for row in report.hashes {
+        let whole = if row.run == "" { row.def.clone() } else { row.run.clone() }
+        out.push("${whole[0u64..std.num.min<u64>(width, whole.len())]}  ${row.name}\n")
+    }
+    for skip in report.skipped { out.push("${"-".repeat(width)}  ${skip.name} (${skip.reason})\n") }
     blood.diag.Rendered { text: move out, code: 0 }
 }
 
@@ -150,7 +159,7 @@ priv fn cone_row(prog: blood.query.ClosedBundle, name: str, group: ConeGroup, mu
         }
         side.functions.push(move function)
     }
-    ConeRow { name: name.clone(), kind: if prog.entry is .Tests { "test" } else { "fn" }, cone: blood.cone.text(whole), code: blood.cone.text(code) }
+    ConeRow { name: name.clone(), kind: if prog.entry is .Tests { "test" } else { "fn" }, run: blood.cone.run_text(whole), code: blood.cone.code_text(code) }
 }
 
 fn exec_cone(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, req: ConeRequest, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
@@ -205,7 +214,7 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
     for d in decls { if d.is_test { let _ = tests.insert(d.name.clone()) } }
     if side.keep { cone_named(ids, mut side) }
 
-    let report = ConeReport { cones: [], skipped: [] }
+    let report = ConeReport { hashes: [], skipped: [] }
     let defs: Vec<ConeDef> = []
     let selected = match cone_candidates(mut owner, names, tests, ids, request.parameters, mut report.skipped, mut defs, side.defs, side.keep) {
         .Ok(value) => value
@@ -222,7 +231,7 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
         if cone_def_rows(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut report, mut details, fmt) is .Err(refused) { return refused }
         if fmt is .Json {
             let surface = cone_public(names.view_of(), decls.view_of())
-            report.surface = cone_surface(surface, report.cones, report.skipped, details)
+            report.surface = cone_surface(surface, report.hashes, report.skipped, details)
             if cone_surface_c(root, surface, decls.view_of(), ids, mut owner, mut disk, lib, sites, staged, edits_len, defining, mut report.linked_c, fmt) is .Err(refused) { return refused }
         }
         return cone_render(report, fmt)
@@ -314,17 +323,17 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .Cone)
             let row = try { cone_row(prog, r.name, group, mut memo, mut side)? } catch {
                 blood.cone.Gap { reason } => {
-                    if gap is .None { gap = .Some(cone_error("cone_gap", "`${r.name}` has no cone: $reason", fmt)) }
+                    if gap is .None { gap = .Some(cone_error("cone_gap", "`${r.name}` has no run hash: $reason", fmt)) }
                     report.skipped.push(ConeSkip { name: r.name.clone(), reason })
                     continue
                 }
             }
-            report.cones.push(row)
+            report.hashes.push(row)
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .Prepare)
         }
     }
     // Before the definition hashes: a target that has no cone at all is still refused.
-    if !side.keep && report.cones.len() == 0 && gap is .Some(refused) { return refused }
+    if !side.keep && report.hashes.len() == 0 && gap is .Some(refused) { return refused }
     // A comparison takes the definition hashes as values, not as rows.
     let unlisted = Map.new<str, blood.cone.Detail>()
     if compiling {
@@ -336,14 +345,14 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
         side.std = cone_std_digest(mut disk, root, program)
     } else if cone_def_rows(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut report, mut unlisted, fmt) is .Err(refused) { return refused }
     side.done = true
-    if side.claim is .Some(claim) { return cone_claim_verdict(claim, report.cones.view_of(), report.skipped.view_of(), side.binary, identity.image.hex(), fmt) }
+    if side.claim is .Some(claim) { return cone_claim_verdict(claim, report.hashes.view_of(), report.skipped.view_of(), side.binary, identity.image.hex(), fmt) }
     cone_render(report, fmt)
 }
 
 priv fn cone_verdict(mut cs: blood.query.QuerySession, sites: ImportSites, records: u64, request: blood.query.QueryRequest, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs } {
     let contexts = query_issue_contexts(mut cs, sites)
     if fmt is .Json { return qv2_json_with_output(mut cs, records, request, contexts, []) }
-    qv2_render_verdict(cs.result.issues.view_of(), fmt, "cone", contexts)
+    qv2_render_verdict(cs.result.issues.view_of(), fmt, "hash", contexts)
 }
 
 /// A comparison that could not be made never exits as though it had found a change.

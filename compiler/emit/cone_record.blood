@@ -1,7 +1,7 @@
 /// The object that puts a program's cone record in its executable (`compiler/cone/record.blood`).
 ///
 /// The record is made from the closed program and linked beside it, so it is no part of what the
-/// cone hashes. Nothing reads it from inside the program: `blood cone --binary` finds its bytes in
+/// cone hashes. Nothing reads it from inside the program: `blood hash --binary` finds its bytes in
 /// the file, and `@llvm.used` keeps the linker from dropping them.
 namespace blood.emit;
 
@@ -26,7 +26,7 @@ priv fn program_cone(mut disk: blood.drive_core.Disk, prog: blood.query.ClosedBu
         let cones = blood.cone.cones_of(prog, [unit], mut memo)?
         let whole = cones.root(prog, unit, native)?
         let code = cones.code(unit) ?? fail blood.cone.Gap { reason: "its root is not in the program" }
-        .Ok((blood.cone.text(whole), blood.cone.text(code)))
+        .Ok((blood.cone.run_text(whole), blood.cone.code_text(code)))
     } catch {
         blood.cone.Gap { reason } => .Err(cone_record_why(reason))
     }
@@ -59,13 +59,13 @@ priv fn render_cone_record_ll(target: str, record: Vec<u8>) -> str {
 pub fn cone_record_object(mut disk: blood.drive_core.Disk, prog: blood.query.ClosedBundle, made: ConeRecordBuild, link: NativeLinkSpec, cfg: EmitConfig, objs_dir: str) -> Option<str> needs { std.os.Libc } fails { EmitFault } {
     let .Main { entry_unit, .. } = prog.entry else { return Option<str>.None }
     let started = std.rt.monotonic_ns()
-    let (cone, code, why) = match program_cone(mut disk, prog, entry_unit, link) {
-        .Ok((cone, code)) => (cone, code, "")
+    let (run, code, why) = match program_cone(mut disk, prog, entry_unit, link) {
+        .Ok((run, code)) => (run, code, "")
         .Err(why) => ("", "", why)
     }
     blood.drive_core.test_phase_trace("cone_record", started)
     let record = blood.cone.record_bytes(blood.cone.Record {
-        cone, code, why, entry: made.entry.clone(), compiler: blood.BLOOD_VERSION.clone(), compiler_id: made.compiler_id.clone(),
+        run, code, why, entry: made.entry.clone(), compiler: blood.BLOOD_VERSION.clone(), compiler_id: made.compiler_id.clone(),
         target: prog.target.clone(), build: made.build.clone(), cc: made.cc.clone(),
     })
     let ll = render_cone_record_ll(prog.target, record)

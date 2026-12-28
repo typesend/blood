@@ -1,8 +1,8 @@
-/// `blood cone --compare REF TARGET...`: what differs between a git commit and the working tree.
+/// `blood hash --compare REF TARGET...`: what differs between a git commit and the working tree.
 ///
 /// The old version is read out of git into a directory of its own through a throwaway index, so the
 /// checkout, its index, its branch and its worktree list stay as they were. Each side is then
-/// hashed the way `blood cone` hashes it, and [[blood.cone.compare]] says what differs.
+/// hashed the way `blood hash` hashes it, and [[blood.cone.compare]] says what differs.
 ///
 /// Each side is first read for definition hashes alone, which compiles nothing. Both sides use one
 /// compiler, std and target, so an equal definition hash means equal behavior and that function is
@@ -21,7 +21,7 @@
 /// hash, their C can't be hashed, or the std library differs under a definition hash.
 namespace blood.drive;
 
-/// What reading one side leaves for the comparison. `keep` is false for a plain `blood cone`.
+/// What reading one side leaves for the comparison. `keep` is false for a plain `blood hash`.
 priv struct ConeSide {
     priv keep: bool = false
     priv done: bool = false
@@ -52,7 +52,7 @@ priv struct ConeSide {
     priv named: Map<blood.ingest.Lineage, str> = Map.new()
 }
 
-priv const CONE_UNREAD: str = "no cone was read for it"
+priv const CONE_UNREAD: str = "no hash was read for it"
 
 @derive(std.Json)
 priv struct ConeCompareReport {
@@ -79,7 +79,7 @@ priv const CONE_NOTHING_COMPARED: u8 = 2
 
 priv fn cone_compare_refusal(kind: str, message: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
     if fmt is .Json { return blood.diag.Rendered.json(ConeCompareRefusal { error: kind.clone(), message: message.clone() }, CONE_NOTHING_COMPARED) }
-    blood.diag.Rendered { text: "cone: nothing compared: $message\n", code: CONE_NOTHING_COMPARED }
+    blood.diag.Rendered { text: "hash: nothing compared: $message\n", code: CONE_NOTHING_COMPARED }
 }
 
 /// The definitions `targets` name. A comparison resolves each target alone, because a target may
@@ -425,7 +425,7 @@ priv fn cone_compare_render(c: blood.cone.Comparison, base: str, commit: str, fm
     }, code)
 }
 
-/// A side that could not be hashed, with the reason the same `blood cone` would have printed.
+/// A side that could not be hashed, with the reason the same `blood hash` would have printed.
 priv fn cone_side_refusal(name: str, side: ConeSide, inner: blood.diag.Rendered, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
     let why = if side.late { "$name does not compile (`blood check` may still pass it)" }
         else if side.broken { "$name does not compile" }
@@ -499,7 +499,7 @@ fn cone_compare(inv: CliInvocation, root: str, identity: blood.emit.BinaryIdenti
         .Err(why) => return cone_compare_refusal("git", why, fmt)
     }
 
-    let made = blood.drive_core.scratch_work_dir("blood-cone-compare-")?
+    let made = blood.drive_core.scratch_work_dir("blood-hash-compare-")?
     defer { std.os.remove_all(made) ?? () }
     // The system temporary directory is reached through a link on macOS.
     let dir = match provide { std.sys.SystemFs } { try std.sys.Fs.resolve(made) } {
