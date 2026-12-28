@@ -1,0 +1,193 @@
+/// Test passes remembered by cone, shared by every checkout one user has and, when they ask, by a
+/// team. `verdicts.blood` stays the first answer: it is local to one store and keyed by the test's
+/// name, its definition and Blood's name-based cone. Only a test it cannot answer comes here.
+///
+/// The key is that file's own key with everything that only names the test blanked: what is left
+/// is the test's cone (`compiler/cone/cone.blood`), the compiler, the host, the environment, the
+/// timeout and the case span. So a pass survives a rename, a move, another worktree, and a change
+/// to a standard library function the test never reaches.
+///
+/// The same rules hold as there. Only passes are kept, only for tests that file may cache, and a
+/// run that disproves a pass removes it. Two more apply here:
+/// - a package that links C is never shared, because what its objects hold depends on the host;
+/// - a test that failed any run in this checkout is in doubt here until it passes a default run,
+///   so another checkout's pass can never hide a failure just seen in this one.
+///
+/// Whoever can write the shared directory can make a test look passed. Share it only with those
+/// trusted to push.
+namespace blood.drive;
+
+priv const CONE_VERDICT_DOMAIN: str = "blood.cone.verdict.v1"
+priv const CONE_DOUBT_DOMAIN: str = "blood.cone.doubt.v1"
+/// Names the shared directory, or turns sharing off with `0`, `off` or `none`.
+priv const SHARED_VERDICTS_ENV: str = "BLOOD_SHARED_VERDICTS"
+/// Under the per-user cache root, beside the workspace stores (`WORKSPACE_WS_SUBDIRS`).
+priv const CONE_VERDICT_SUBDIRS: [str; 2] = ["v1", "cones"]
+
+/// Where one run shares passes, and the parts of the key every test of the run has in common.
+/// The contexts are [[k2_verdict_context_with]] and [[k2_verdict_pure_context]] without the
+/// standard library's digest: a cone already holds every library function its test runs.
+struct ConeVerdictStore {
+    priv dir: str
+    priv context: Option<blood.Hash>
+    priv pure_context: blood.Hash
+}
+
+@derive(Eq, bind.Pack, Copy)
+priv struct ConeVerdictRow { priv key: blood.Hash, priv engine: u8, priv ran: u64 }
+
+/// The directory this run shares passes through. By default only a store under the per-user cache
+/// shares, so a store placed somewhere by hand (`--db`) stays as private as it was asked to be.
+priv fn cone_verdict_dir(db: str) -> Option<str> needs { std.os.Libc } {
+    let raw = blood.drive_core.env_text(SHARED_VERDICTS_ENV)
+    if raw != "" {
+        if blood.drive_core.env_value_disabled(raw) { return .None }
+        return blood.host.cache_override_dir(std.path.host_flavor(), raw)
+    }
+    let root = blood.drive_core.resolve_cache_root()
+    if !db.starts_with("${cache_subdir(root, blood.drive_core.WORKSPACE_WS_SUBDIRS)}/") { return .None }
+    .Some(cache_subdir(root, CONE_VERDICT_SUBDIRS))
+}
+
+priv fn cache_subdir(root: str, parts: [str; 2]) -> str { "$root/${parts[0]}/${parts[1]}" }
+
+priv fn cone_verdict_store(db: str, identity: blood.emit.BinaryIdentity, target: str, p: blood.runner.TestPolicy, direct: bool, write_memo: bool) -> Option<ConeVerdictStore> needs { std.os.Libc } {
+    let dir = cone_verdict_dir(db) ?? return .None
+    let no_library = blood.zero_hash()
+    .Some(ConeVerdictStore {
+        dir
+        context: k2_verdict_context_with(identity, no_library, target, p, direct, write_memo)
+        pure_context: k2_verdict_pure_context(identity, no_library, p, direct)
+    })
+}
+
+/// `t` with its name, definition and name-based cone replaced by `cone`, so the shared key is
+/// whatever [[k2_verdict_key]] says an answer depends on, now and after it learns more.
+priv fn cone_verdict_key(store: ConeVerdictStore, t: blood.runner.SelectedTest, cone: blood.Hash) -> Option<blood.Hash> {
+    let nobody = blood_core.DefId { hi: 0, lo: 0 }
+    let anonymous = blood.runner.SelectedTest {
+        name: ""
+        cone: blood.query.TestConeSpec.of(t.cone.tier, t.target, blood.query.as_lineage(nobody), cone)
+        ..t.clone()
+    }
+    let no_c = blood.zero_hash()
+    if k2_verdict_is_pure(anonymous, no_c) { return .Some(k2_verdict_key_pure(store.pure_context, nobody, anonymous)) }
+    .Some(k2_verdict_key_native(store.context ?? return .None, nobody, anonymous, no_c))
+}
+
+priv fn cone_verdict_path(dir: str, key: blood.Hash) -> str { "$dir/${key.hex()}" }
+
+/// Beside the store's own verdicts: `name` failed here and has not passed a default run since.
+priv fn cone_doubt_path(verdict_dir: str, name: str) -> str {
+    "${k2_run_trim_dir(verdict_dir)}-doubts/${blood.digest(CONE_DOUBT_DOMAIN, std.bytes.of_str(name)).hex()}"
+}
+
+priv fn cone_doubt(verdict_dir: str, name: str) needs { std.sys.Fs } {
+    if verdict_dir == "" || name == "" { return }
+    let path = cone_doubt_path(verdict_dir, name)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? return) ?? return
+    std.sys.Fs.write(path, std.bytes.of_str("")) ?? ()
+}
+
+/// Whether a miss may ask the shared store about `t`: the run shares, `t` is one the local cache
+/// keeps, and it links no C (whose probes settle by name or link proof, never `.Immediate`).
+fn cone_verdict_wanted(h: K2TestHost, probe: K2VerdictProbe) -> bool {
+    h.verdicts is .On(store) && store.cones is .Some && !(store.access is .RevokeOnly)
+        && probe.key is .Some && probe.settle_mode is .Immediate
+}
+
+/// Answer `t` from a pass of the same cone, or note under which key to share the pass this run
+/// is about to observe. A hit is filed in the local cache too, so the next run asks nobody.
+fn cone_verdict_recall(mut h: K2TestHost, t: blood.runner.SelectedTest, cone: blood.Hash, may_read: bool, mut probe: K2VerdictProbe, mut c: K2Choice) -> bool needs { std.sys.Fs } {
+    let (key, path, doubt, can_read) = match h.verdicts {
+        .Off => return false
+        .On(store) => {
+            let shared = store.cones ?? return false
+            let key = cone_verdict_key(shared, t, cone) ?? return false
+            (key, cone_verdict_path(shared.dir, key), cone_doubt_path(store.dir, t.name), store.access.can_read())
+        }
+    }
+    probe.cone_key = .Some(key)
+    if !may_read || !can_read || (std.sys.Fs.exists(doubt) ?? true) { return false }
+    let bytes = k2_reach_bytes_read(path, K2_VERDICT_FILE_LIMIT) ?? return false
+    let row = k2_reach_open<ConeVerdictRow>(CONE_VERDICT_DOMAIN, bytes.view_of()) ?? return false
+    if row.key != key { return false }
+    let as_local = K2VerdictRow { key, name: t.name.clone(), engine: row.engine, ran: row.ran }
+    if !k2_verdict_apply_row(mut probe, key, t, as_local, false) { return false }
+    c.observation = std.mem.replace<Option<blood.runner.TestObservation>>(mut probe.hit, .None)
+    c.cached = true
+    k2_verdict_settle(mut h, probe, c)
+    true
+}
+
+/// Share or take back what this run observed, wherever the local cache settles `probe`.
+priv fn cone_verdict_settle(store: K2VerdictStore, probe: K2VerdictProbe, c: K2Choice, o: blood.runner.TestObservation, passed: bool) needs { std.sys.Fs } {
+    if !passed { cone_doubt(store.dir, c.name) }
+    let .Some(shared) = store.cones else { return }
+    let .Some(key) = probe.cone_key else { return }
+    let path = cone_verdict_path(shared.dir, key)
+    if !passed { let _ = k2_verdict_remove(path); return }
+    if !c.cached { let _ = k2_verdict_remove(cone_doubt_path(store.dir, c.name)) }
+    // A cutover ran on another engine than the key names, so it stays a local fact.
+    if o.cutover is .Some || (probe.pure_vm && !(o.engine is .Vm)) { return }
+    let row = ConeVerdictRow { key, engine: k2_engine_code(o.engine), ran: o.ran }
+    if k2_reach_bytes_read(path, K2_VERDICT_FILE_LIMIT) is .Some(bytes)
+        && k2_reach_open<ConeVerdictRow>(CONE_VERDICT_DOMAIN, bytes.view_of()) is .Some(held) && held == row { return }
+    let framed = k2_pack_enveloped(CONE_VERDICT_DOMAIN, row) ?? return
+    blood.host.make_cache_dir_all(shared.dir) ?? return
+    let _ = CheckoutFile { path, limit: K2_VERDICT_FILE_LIMIT }.save(framed)
+}
+
+/// Say why tests ran without asking the shared store. They still ran, so this is never an error.
+priv fn cone_verdict_unshared(why: str) needs { std.os.Libc } {
+    let note = k2_sanitize_terminal_text("note: test passes not shared: $why", false)
+    provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(note) }
+}
+
+/// The cones of `prog`'s tests by definition.
+priv fn cone_verdict_cones(prog: blood.query.ClosedBundle, mut memo: blood.cone.Memo) -> Map<blood.ingest.Lineage, blood.Hash> fails { blood.cone.Gap } {
+    let out: Map<blood.ingest.Lineage, blood.Hash> = Map.new()
+    let .Tests { cases, .. } = prog.entry else { return out }
+    let units: Vec<u64> = []
+    for t in cases { units.push(prog.unit_by_id.lookup(t.unit_id) ?? fail blood.cone.Gap { reason: "a test is missing" }) }
+    let cones = blood.cone.cones_of(prog, units, mut memo)?
+    for i in 0..cases.len() { out.insert(cases[i].lin, cones.root(prog, units[i], .None)?) }
+    out
+}
+
+/// The cone of `env`'s test, hashing every uncached test of its cohort together the first time
+/// one of them is asked about.
+fn cone_verdict_cohort_cone(env: K2CohortEnv, mut cs: blood.query.QuerySession, session_state: K2SessionState, mut cohorts: K2CohortCache) -> Option<blood.Hash> needs { std.os.Libc, std.sys.Fs } {
+    let known = cohorts.cones is .Some((prod, _)) && prod == env.prod
+    if !known {
+        if session_state is .Released { return .None }
+        let ids: Vec<blood_core.DefId> = []
+        for i in 0..env.pick_ids.len() {
+            // A test with a step budget is linked alone, so no batch holds it.
+            if env.pick_ids[i] is .Some(uncached) && env.row_by_lin.get_view(blood.query.as_lineage(uncached)) is .Some(row) && row.counted_group == 0 { ids.push(uncached) }
+        }
+        let found: Map<blood.ingest.Lineage, blood.Hash> = if ids.len() == 0 { Map.new() } else {
+            try {
+                let batch = cs.selected_test_batch(env.prod, ids)?
+                let prog = cs.closed_test_batch(batch)?
+                cone_verdict_cones(prog, mut cohorts.cone_memo)?
+            } catch {
+                blood.cone.Gap { reason } => { cone_verdict_unshared(reason); Map.new() }
+                fault => { cone_verdict_unshared(qv2_query_fault_text(fault)); Map.new() }
+            }
+        }
+        cohorts.cones = .Some((env.prod, move found))
+    }
+    let .Some((_, cones)) = cohorts.cones else { return .None }
+    cones.lookup(blood.query.as_lineage(env.hit.id))
+}
+
+/// The cone of one test linked alone.
+fn cone_verdict_single_cone(mut cs: blood.query.QuerySession, product: blood_core.Product, id: blood_core.DefId) -> Option<blood.Hash> needs { std.os.Libc, std.sys.Fs } {
+    let memo = blood.cone.Memo.new()
+    let cones = try { cone_verdict_cones(cs.closed(product)?, mut memo)? } catch {
+        blood.cone.Gap { reason } => { cone_verdict_unshared(reason); return .None }
+        fault => { cone_verdict_unshared(qv2_query_fault_text(fault)); return .None }
+    }
+    cones.lookup(blood.query.as_lineage(id))
+}

@@ -1,0 +1,174 @@
+/// Sharing passes by cone: what one checkout may answer for another, and what it never may.
+namespace blood.drive;
+
+priv fn cv_store(dir: str) -> ConeVerdictStore {
+    ConeVerdictStore { dir: "$dir/shared", context: .Some(kv_hash("ctx")), pure_context: kv_hash("pure") }
+}
+
+priv fn cv_host(dir: str, access: VerdictAccess) -> K2TestHost needs { std.os.Libc } fails { blood.emit.EmitFault } {
+    let h = kp_host()?
+    h.verdicts = .On(K2VerdictStore {
+        dir: "$dir/verdicts", access, context: .Some(kv_hash("local")), pure_context: kv_hash("local-pure"), cones: .Some(cv_store(dir))
+    })
+    h
+}
+
+priv fn cv_test(name: str, n: u64) -> blood.runner.SelectedTest {
+    kv_selected(blood_core.DefId { hi: n, lo: n }, name, "aarch64-apple-darwin", .Pure, .Vm)
+}
+
+priv fn cv_choice(name: str, stop: blood.runner.TestStop) -> K2Choice {
+    K2Choice {
+        name: name.clone(), id: "1:1", depth: 0, reason: .Direct, tier: .Some(.Pure), engine: .Some(.Vm), cases: 1
+        observation: .Some(blood.runner.TestObservation { engine: .Vm, stop, ran: 1 })
+    }
+}
+
+/// Ask for `t` with cone `cone`, and settle `stop` when nobody answers. Returns whether anyone did.
+priv fn cv_ask(mut h: K2TestHost, t: blood.runner.SelectedTest, cone: str, stop: blood.runner.TestStop) -> bool needs { std.sys.Fs } {
+    let probe = K2VerdictProbe { key: .Some(kv_hash("local-${t.name}")), pure_vm: true }
+    let c = cv_choice(t.name, stop)
+    c.observation = .None
+    if cone_verdict_recall(mut h, t, kv_hash(cone), true, mut probe, mut c) { return c.cached && k2_default_pass(c, c.observation ?? return false) }
+    k2_verdict_settle(mut h, probe, cv_choice(t.name, stop))
+    false
+}
+
+test "the shared key ignores what a test is called and keeps what its answer depends on" {
+    let store = cv_store("/x")
+    let base = cv_test("a", 1)
+    let key = cone_verdict_key(store, base, kv_hash("cone"))
+    assert key is .Some
+    assert cone_verdict_key(store, cv_test("renamed", 2), kv_hash("cone")) == key
+    assert cone_verdict_key(store, base, kv_hash("other")) != key
+    let slower = blood.runner.SelectedTest { limit_ms: 2000, ..base.clone() }
+    assert cone_verdict_key(store, slower, kv_hash("cone")) != key
+    // A property test's default seed comes from its name, so a renamed one starts elsewhere.
+    let reseeded = blood.runner.SelectedTest { span: blood.runner.SimSpan { start: 9, count: 1 }, ..base.clone() }
+    assert cone_verdict_key(store, reseeded, kv_hash("cone")) != key
+    let native = blood.runner.SelectedTest { engine: .Native, ..base.clone() }
+    assert cone_verdict_key(store, native, kv_hash("cone")) != key
+}
+
+test "a pass is shared by cone and a failure never is" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-verdict-share")?
+        defer { std.os.remove_all(dir) ?? () }
+        let h = cv_host(dir, .ReadWrite)?
+        assert !cv_ask(mut h, cv_test("one", 1), "good", .Complete)
+        assert cv_ask(mut h, cv_test("two", 2), "good", .Complete)
+        assert !cv_ask(mut h, cv_test("three", 3), "bad", .Failed)
+        assert !cv_ask(mut h, cv_test("four", 4), "bad", .Failed)
+    }
+}
+
+test "a failure takes back the shared pass and keeps the test in doubt until it passes here" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-verdict-doubt")?
+        defer { std.os.remove_all(dir) ?? () }
+        let h = cv_host(dir, .ReadWrite)?
+        assert !cv_ask(mut h, cv_test("t", 1), "c", .Complete)
+        assert cv_ask(mut h, cv_test("t", 1), "c", .Complete)
+        // A run told not to read (BLOOD_NO_VERDICT_CACHE=1) sees it fail.
+        let fresh = cv_host(dir, .WriteOnly)?
+        assert !cv_ask(mut fresh, cv_test("t", 1), "c", .Failed)
+        assert !cv_ask(mut h, cv_test("other", 2), "c", .Complete)
+        // `other` shared the pass again, but this checkout saw `t` fail.
+        assert cv_ask(mut h, cv_test("another", 3), "c", .Complete)
+        assert !cv_ask(mut h, cv_test("t", 1), "c", .Complete)
+        assert cv_ask(mut h, cv_test("t", 1), "c", .Complete)
+    }
+}
+
+test "a failed fuzz or replay run puts the test in doubt" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-verdict-fuzz")?
+        defer { std.os.remove_all(dir) ?? () }
+        let h = cv_host(dir, .ReadWrite)?
+        assert !cv_ask(mut h, cv_test("t", 1), "c", .Complete)
+        k2_verdict_revoke_failed_choices("$dir/verdicts", "", [cv_choice("t", .Failed)], [], false)
+        assert !cv_ask(mut h, cv_test("t", 1), "c", .Complete)
+    }
+}
+
+test "a damaged or mislabeled shared pass is only a miss" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-verdict-damage")?
+        defer { std.os.remove_all(dir) ?? () }
+        let h = cv_host(dir, .ReadWrite)?
+        assert !cv_ask(mut h, cv_test("t", 1), "c", .Complete)
+        let good = cone_verdict_path("$dir/shared", cone_verdict_key(cv_store(dir), cv_test("t", 1), kv_hash("c")) ?? kv_hash(""))
+        let other = cone_verdict_path("$dir/shared", cone_verdict_key(cv_store(dir), cv_test("t", 1), kv_hash("d")) ?? kv_hash(""))
+        std.sys.Fs.write(other, std.sys.Fs.read(good)?)?
+        assert !cv_ask(mut h, cv_test("u", 2), "d", .Failed)
+        kv_damage("$dir/shared")
+        assert !cv_ask(mut h, cv_test("v", 3), "c", .Complete)
+        assert cv_ask(mut h, cv_test("w", 4), "c", .Complete)
+    }
+}
+
+test "a read-only run reads shared passes and writes nothing" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-verdict-frozen")?
+        defer { std.os.remove_all(dir) ?? () }
+        let frozen = cv_host(dir, .ReadOnly)?
+        assert !cv_ask(mut frozen, cv_test("t", 1), "c", .Complete)
+        assert !(std.sys.Fs.exists("$dir/shared")?)
+        let h = cv_host(dir, .ReadWrite)?
+        assert !cv_ask(mut h, cv_test("t", 1), "c", .Complete)
+        assert cv_ask(mut frozen, cv_test("t", 1), "c", .Complete)
+    }
+}
+
+test "a test that links C, or that no cache may keep, never asks" {
+    provide { std.os.Libc } {
+        let h = cv_host("/x", .ReadWrite)?
+        let key = kv_hash("k")
+        assert cone_verdict_wanted(h, K2VerdictProbe { key: .Some(key) })
+        assert !cone_verdict_wanted(h, K2VerdictProbe {})
+        assert !cone_verdict_wanted(h, K2VerdictProbe { key: .Some(key), settle_mode: .EvictByNameOnly })
+        let revoking = cv_host("/x", .RevokeOnly { no_cache: false })?
+        assert !cone_verdict_wanted(revoking, K2VerdictProbe { key: .Some(key) })
+    }
+}
+
+test "only a store under the user's own cache shares unless told where" {
+    provide { std.os.Libc } {
+        let saved = blood.drive_core.env_text(SHARED_VERDICTS_ENV)
+        defer { blood.drive_core.host_set_knob("SHARED_VERDICTS", saved) }
+        blood.drive_core.host_set_knob("SHARED_VERDICTS", "")
+        let root = blood.drive_core.resolve_cache_root()
+        assert cone_verdict_dir("$root/v1/ws/00112233445566778899aabbccddeeff/f1") == .Some("$root/v1/cones")
+        assert cone_verdict_dir("/somewhere/else/db") is .None
+        blood.drive_core.host_set_knob("SHARED_VERDICTS", "/team/passes")
+        assert cone_verdict_dir("/somewhere/else/db") == .Some("/team/passes")
+        blood.drive_core.host_set_knob("SHARED_VERDICTS", "off")
+        assert cone_verdict_dir("$root/v1/ws/00112233445566778899aabbccddeeff/f1") is .None
+        blood.drive_core.host_set_knob("SHARED_VERDICTS", "relative/dir")
+        assert cone_verdict_dir("$root/v1/ws/00112233445566778899aabbccddeeff/f1") is .None
+    }
+}
+
+test "a second checkout answers every test from the first, and an edit re-runs only its callers" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-verdict-two")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = blood.drive_core.env_text(SHARED_VERDICTS_ENV)
+        defer { blood.drive_core.host_set_knob("SHARED_VERDICTS", saved) }
+        blood.drive_core.host_set_knob("SHARED_VERDICTS", "$dir/shared")
+        let disk = blood.drive_core.system_disk()
+        for side in ["one", "two"] { std.sys.Fs.make_dir_all("$dir/$side")?; kf_seed_std("$dir/$side")? }
+        let req = TestRequest {}
+        let first = kv_run(mut disk, "$dir/one", kv_app("$dir/one")?, req, false)?
+        assert first.choices.len() == 3
+        for c in first.choices { assert !c.cached }
+        let root = kv_app("$dir/two")?
+        kv_helpers(root, "40u64 + x", "x * 2u64")?
+        let second = kv_run(mut disk, "$dir/two", root, req, false)?
+        assert !kv_cached(second, "app.a1") && !kv_cached(second, "app.a2")
+        assert kv_cached(second, "app.b1")
+        kv_helpers(root, "x + 40u64", "x * 2u64")?
+        let third = kv_run(mut disk, "$dir/two", root, req, false)?
+        for c in third.choices { assert c.cached }
+    }
+}

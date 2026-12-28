@@ -526,6 +526,8 @@ fn k2_prepare_choice_cohort(
     k2_retire_orphan_witnesses(mut h, env.hit.id, !(t.abi.kind is .SeedRing { .. }), env.listing)
     let bypass = k2_verdict_bypass(h, env.hit.id, is_seeded, replay_witness is .Some)
     let remembered = k2_prepare_probe(mut disk, mut h, mut native_memo, env.hit.id, t, env.path, env.listing, mut c, bypass) ?? return true
+    if cone_verdict_wanted(h, remembered) && cone_verdict_cohort_cone(env, mut cs, session_state, mut cohorts) is .Some(cone)
+        && cone_verdict_recall(mut h, t, cone, bypass is .None, mut remembered, mut c) { return true }
     let cacheable = k2_choice_cacheable(c)
     if env.row.counted_group != 0u32 { return false }
     let (cut, step) = k2_resolve_direct_step(disk, h, remembered.cut, mut t)?
@@ -695,6 +697,8 @@ fn k2_prepare_choice(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Sess
     k2_retire_orphan_witnesses(mut h, hit.id, !(t.abi.kind is .SeedRing { .. }), listing)
     let bypass = k2_verdict_bypass(h, hit.id, is_seeded, replay_witness is .Some)
     let remembered = k2_prepare_probe(mut disk, mut h, mut native_memo, hit.id, t, path, listing, mut c, bypass) ?? return
+    if cone_verdict_wanted(h, remembered) && cone_verdict_single_cone(mut cs, product, hit.id) is .Some(cone)
+        && cone_verdict_recall(mut h, t, cone, bypass is .None, mut remembered, mut c) { return }
     let cacheable = k2_choice_cacheable(c)
     let (cut, step) = k2_resolve_direct_step(disk, h, remembered.cut, mut t)?
     let scratch_c: Option<str> = .None
@@ -898,7 +902,7 @@ fn k2_run_cohort_session(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
         // Cohort builds read `picked_ids` both for release debug warnings and to capture
         // a native link proof when a later picked sibling is cacheable.
         let need_picked_ids = h.policy.effective_release() || (!r.listing && !cold && k2_verdicts_can_capture_native(disk, h))
-        let need_pick_ids = is_last_group && !r.listing
+        let need_pick_ids = !r.listing
         let picked_ids = Set.with_capacity<blood_core.DefId>(if need_picked_ids { g.picks.len() } else { 0u64 })
         let pick_ids: Vec<Option<blood_core.DefId>> = Vec.with_capacity(if need_pick_ids { g.picks.len() } else { 0u64 })
         if need_picked_ids || need_pick_ids {

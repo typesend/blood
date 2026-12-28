@@ -129,6 +129,8 @@ struct K2VerdictStore {
     context: Option<blood.Hash>
     /// Toolchain- and target-free context used only for pure VM tests (`k2_verdict_is_pure`).
     pure_context: blood.Hash
+    /// Where passes are shared by cone (`cone_verdicts.blood`), when this run shares any.
+    cones: Option<ConeVerdictStore> = .None
     /// Native link fingerprints by package key, checked before `native_routes`; `None` disables
     /// the package for the rest of the run after a resolution or declared-tree skip.
     native: Map<str, Option<blood.Hash>> = Map.new()
@@ -999,10 +1001,10 @@ fn k2_verdicts_for(inv: CliInvocation, req: TestRequest, identity: blood.emit.Bi
     }
     let context = k2_verdict_context_with(identity, library, target, p, direct, !inv.read_only_store)
     let pure_context = k2_verdict_pure_context(identity, library, p, direct)
-    match context {
-        .Some(ctx) => k2_verdicts_open("$db/$K2_VERDICT_LEAF", "$db/$K2_RUN_LEAF", access, ctx, pure_context)
-        .None => verdicts_open_pure("$db/$K2_VERDICT_LEAF", "$db/$K2_RUN_LEAF", access, pure_context)
-    }
+    .On(K2VerdictStore {
+        dir: "$db/$K2_VERDICT_LEAF", runs_dir: "$db/$K2_RUN_LEAF", access, context, pure_context
+        cones: cone_verdict_store(db, identity, target, p, direct, !inv.read_only_store)
+    })
 }
 
 /// One cone that may answer from memory: cacheable tier, no process state, no fibers, a real span.
@@ -1807,6 +1809,8 @@ struct K2VerdictProbe {
     /// submitted non-pass. Only queued misses (`.Proved` and `.Cold`) later publish via
     /// [[k2_verdict_settle_pending_native]]; `.Declined` misses discard their passes.
     priv settle_mode: VerdictSettleMode = .Immediate
+    /// The key this test's pass is shared under, once [[cone_verdict_recall]] has asked.
+    cone_key: Option<blood.Hash> = .None
 }
 
 fn k2_verdict_apply_row(mut probe: K2VerdictProbe, key: blood.Hash, t: blood.runner.SelectedTest, row: K2VerdictRow, allow_cutover: bool) -> bool {
@@ -2020,6 +2024,7 @@ fn k2_verdict_revoke_failed_choices(
         if seen_targets.insert(tk) { targets.push((id.clone(), name.clone())) }
     }
     if names.len() == 0u64 { return }
+    for name in names.items_view() { cone_doubt(dir, name) }
 
     let revoke_key = blood.zero_hash()
     let removed = false
@@ -2110,6 +2115,7 @@ priv fn k2_verdict_settle(mut h: K2TestHost, probe: K2VerdictProbe, c: K2Choice)
         }
         .Immediate | .EvictKeyOnly => ()
     }
+    if h.verdicts is .On(store) { cone_verdict_settle(store, probe, c, o, passed) }
     let .Some(key) = probe.key else { return }
     let native_path = if probe.native_key is .Some(nk) {
         let (_, np) = k2_verdict_path(dir, nk)
