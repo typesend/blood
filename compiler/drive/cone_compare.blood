@@ -4,16 +4,19 @@
 /// checkout, its index, its branch and its worktree list stay as they were. Each side is then
 /// hashed the way `blood cone` hashes it, and [[blood.cone.compare]] says what differs.
 ///
-/// Two functions that both have a cone are compared by it. Anything else with a definition hash,
-/// such as a generic function, a caller-layer one, an impl or a layer, is compared by that. A
-/// definition hash leaves out what runs beside the definition, so that is compared apart: the C its
-/// package links with the functions C can call back, and the std library where the checkout holds it.
+/// Each side is first read for definition hashes alone, which compiles nothing. Both sides use one
+/// compiler, std and target, so an equal definition hash means equal behavior and that function is
+/// done. A definition hash leaves out what runs beside the definition, so that is compared apart:
+/// the C its package links with the functions C can call back, and the std library where the
+/// checkout holds it. Only the functions this leaves open are then compiled on both sides and
+/// compared by their cones. A generic function, a caller-layer one, an impl or a layer has no cone
+/// and is compared by its definition hash alone.
 ///
 /// Both sides read a new store of their own. A deriver can be handed what an earlier build left in
 /// a store (#8538), so a used store against a new one would report changes nobody made, and an
 /// explicit store can name another checkout (#1222).
 ///
-/// Exit codes: 0 nothing changed (renames are not changes), 1 something changed or was edited, 2
+/// Exit codes: 0 nothing changed (renames and rewrites to the same code are not changes), 1 something changed or was edited, 2
 /// nothing was compared, 3 no change was seen but some definitions can't be told: they have no
 /// hash, their C can't be hashed, or the std library differs under a definition hash.
 namespace blood.drive;
@@ -31,6 +34,11 @@ priv struct ConeSide {
     priv binary: str = ""
     /// `--defs`: hash what was written and compile nothing.
     priv defs: bool = false
+    /// The functions a comparison still needs compiled. While it is empty a side reads only
+    /// definition hashes.
+    priv compile: Set<str> = Set.new()
+    /// The functions and tests this side could compile.
+    priv closable: Set<str> = Set.new()
     priv functions: Vec<blood.cone.Function> = []
     /// The definition hash of each selected definition, or why it has none.
     priv written: Map<blood_core.DefName, ConeWritten> = Map.new()
@@ -54,6 +62,7 @@ priv struct ConeCompareReport {
     commit: str
     verdict: str
     changed: Vec<blood.cone.Change>
+    rewritten: Vec<str>
     edited: Vec<blood.cone.Entry>
     renamed: Vec<blood.cone.Rename>
     added: Vec<blood.cone.Entry>
@@ -387,6 +396,7 @@ priv fn cone_compare_text(c: blood.cone.Comparison, base: str) -> str {
     cone_section(mut out, "changed, own code", own)
     cone_section(mut out, "changed, only through what they call", through)
     cone_section(mut out, "changed, own code or a callee's", either)
+    cone_section(mut out, "rewritten, same behaviour", [n.clone() for n in c.rewritten])
     cone_section(mut out, "edited, effect can't be told", [cone_entry_line(e) for e in c.edited])
     cone_section(mut out, "renamed", [
         "${std.text.join(r.from, ", ")} -> ${std.text.join(r.to, ", ")}" for r in c.renamed
@@ -395,9 +405,10 @@ priv fn cone_compare_text(c: blood.cone.Comparison, base: str) -> str {
     cone_section(mut out, "removed", [cone_entry_line(e) for e in c.removed])
     cone_section(mut out, "linked C, the runtime or exported functions under these changed", [n.clone() for n in c.linked])
     cone_section(mut out, "can't tell", [cone_entry_line(e) for e in c.unknown])
-    let counts = "${c.changed.len()} changed, ${c.edited.len()} edited, ${c.added.len()} added, ${c.removed.len()} removed, ${c.unchanged} unchanged, ${c.unknown.len()} can't tell"
+    let rewritten = if c.rewritten.len() == 0 { "" } else { "${c.rewritten.len()} rewritten, " }
+    let counts = "${c.changed.len()} changed, $rewritten${c.edited.len()} edited, ${c.added.len()} added, ${c.removed.len()} removed, ${c.unchanged} unchanged, ${c.unknown.len()} can't tell"
     match c.verdict() {
-        .Same => out.push("nothing changed from $base: ${c.unchanged} unchanged (names and line numbers in crash messages may differ)\n")
+        .Same => out.push("${if rewritten == "" { "nothing changed" } else { "no change in behaviour" }} from $base: $rewritten${c.unchanged} unchanged (names and line numbers in crash messages may differ)\n")
         .Differs => out.push("$counts since $base\n")
         .Unsure => out.push("no change seen from $base in the ${c.unchanged} that could be compared; ${c.unknown.len()} can't be told\n")
     }
@@ -409,7 +420,7 @@ priv fn cone_compare_render(c: blood.cone.Comparison, base: str, commit: str, fm
     if !(fmt is .Json) { return blood.diag.Rendered { text: cone_compare_text(c, base), code } }
     blood.diag.Rendered.json(ConeCompareReport {
         base: base.clone(), commit: commit.clone(), verdict: verdict.clone(),
-        changed: c.changed.clone(), edited: c.edited.clone(), renamed: c.renamed.clone(), added: c.added.clone(), removed: c.removed.clone(),
+        changed: c.changed.clone(), rewritten: c.rewritten.clone(), edited: c.edited.clone(), renamed: c.renamed.clone(), added: c.added.clone(), removed: c.removed.clone(),
         linked: c.linked.clone(), unknown: c.unknown.clone(), unchanged: c.unchanged,
     }, code)
 }
@@ -425,6 +436,54 @@ priv fn cone_side_refusal(name: str, side: ConeSide, inner: blood.diag.Rendered,
 /// `inv` reading a new store at `db`, whatever store it named.
 priv fn cone_own_store(inv: CliInvocation, db: str) -> CliInvocation {
     CliInvocation { db: db.clone(), db_explicit: true, branch: DRIVE_DEFAULT_BRANCH, branch_explicit: false, slot: .None, read_only_store: false, frozen: false, ..inv.clone() }
+}
+
+/// Whether `def` alone says `a` and `b` behave alike.
+priv fn cone_alike(a: blood.cone.Function, b: blood.cone.Function) -> bool {
+    a.def is .Some(x) && b.def is .Some(y) && x.eq(y) && a.def_linked is .Some(c) && b.def_linked is .Some(d) && c.eq(d)
+}
+
+/// The names to compile on both sides: every function that has no equal under its own name, or
+/// under a name only the other side has.
+priv fn cone_to_compile(old: Vec<blood.cone.Function>, new: Vec<blood.cone.Function>) -> Set<str> {
+    let before = Map.new<str, u64>()
+    let after = Set.new<str>()
+    for i in 0..old.len() { before.insert_str_view(old[i].name, i) }
+    for f in new { let _ = after.insert_str_view(f.name) }
+    let out = Set.new<str>()
+    let arrived: Vec<u64> = []
+    for j in 0..new.len() {
+        match before.get_cloned(new[j].name) {
+            .Some(i) => if !cone_alike(old[i], new[j]) { let _ = out.insert(new[j].name.clone()) }
+            .None => arrived.push(j)
+        }
+    }
+    let left = [i for i in 0..old.len() if !after.contains(old[i].name)]
+    for i in left {
+        if !(for j in arrived { if cone_alike(old[i], new[j]) { break true } } else { false }) { let _ = out.insert(old[i].name.clone()) }
+    }
+    for j in arrived {
+        if !(for i in left { if cone_alike(old[i], new[j]) { break true } } else { false }) { let _ = out.insert(new[j].name.clone()) }
+    }
+    out
+}
+
+/// Put what compiling `side` found onto what its definition hashes said.
+priv fn cone_merge(mut side: Vec<blood.cone.Function>, compiled: Vec<blood.cone.Function>) {
+    let found = Map.new<str, u64>()
+    for i in 0..compiled.len() { found.insert_str_view(compiled[i].name, i) }
+    for function in mut side {
+        let .Some(i) = found.get_cloned(function.name) else { continue }
+        let from = compiled[i]
+        if from.code is .None {
+            if function.def is .None { function.note = from.note.clone() }
+            continue
+        }
+        function.code = from.code
+        function.linked = from.linked
+        function.detail = from.detail.clone()
+        function.note = from.note.clone()
+    }
 }
 
 priv fn cone_other_std(mut function: blood.cone.Function) {
@@ -483,6 +542,23 @@ fn cone_compare(inv: CliInvocation, root: str, identity: blood.emit.BinaryIdenti
     if !one_std {
         for function in mut old.functions { cone_other_std(mut function) }
         for function in mut new.functions { cone_other_std(mut function) }
+    }
+    let compile = Set.new<str>()
+    for name in cone_to_compile(old.functions, new.functions).items_view() {
+        if old.closable.contains(name) || new.closable.contains(name) { let _ = compile.insert_str_view(name) }
+    }
+    if compile.len() != 0 {
+        let after = ConeSide { keep: true, compile: compile.clone() }
+        let after_read = cone_read(new_inv, root, mut new_lib, identity, req.targets, mut prof, mut after)?
+        if !after.done { return cone_side_refusal("the working tree", after, after_read, fmt) }
+        let before = ConeSide { keep: true, compile: move compile }
+        let before_read = cone_read(old_inv, old_root, mut old_lib, identity, new.targets, mut prof, mut before)?
+        if !before.done {
+            let shown = blood.diag.Rendered { text: before_read.text.replace("$tree/", "$base:"), code: before_read.code }
+            return cone_side_refusal(old_name, before, shown, fmt)
+        }
+        cone_merge(mut new.functions, after.functions)
+        cone_merge(mut old.functions, before.functions)
     }
     let result = blood.cone.compare(std.mem.take(mut old.functions), std.mem.take(mut new.functions))
     cone_compare_render(result, base, commit.hash, fmt)
