@@ -885,6 +885,7 @@ priv fn qv2_binary_archived(
         Option.Some { value: (sp, report) } => (Option<str>.Some { value: sp }, report)
         Option.None => (Option<str>.None, blood.emit.emit_pgo_report_empty())
     }
+    let cone_obj = qv2_cone_record_object(mut disk, prog, root, cmd, cc_path, emitter, dir, eff_host_cache.clone(), host_cache_access, stage_obj is .Some(_))?
     let (staged_archive, archive_stage_dir) = k2_std_archive_stage(move std_archive)
     defer {
         if archive_stage_dir is Option.Some { value } { let _ = try std.os.remove_all(value) }
@@ -902,6 +903,7 @@ priv fn qv2_binary_archived(
     // emission) receives the same regular-file check as every shard object.
     let link_objs = move result.objects
     if stage_obj is Option.Some(sp) { link_objs.push(sp.clone()) }
+    if cone_obj is .Some(path) { link_objs.push(path.clone()) }
     if result.std_archive is Option.Some(ap) { link_objs.push(ap.clone()) }
     for obj in link_objs {
         if !blood.emit.obj_receipt_regular(obj) { fail HostRefusal { text: "object changed under the build: $obj" } }

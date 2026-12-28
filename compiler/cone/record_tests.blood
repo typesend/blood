@@ -1,0 +1,124 @@
+/// The record in a binary: what reading one accepts, and everything it refuses.
+namespace blood.cone;
+
+priv fn sample(cone: str) -> Record {
+    Record {
+        cone: cone.clone(), code: if cone == "" { "" } else { "cone1:cc" }, why: "", entry: "app.main", compiler: "0.0.25", compiler_id: "ab12",
+        target: "arm64-apple-macosx", build: "--release", cc: "clang; flags -O3",
+    }
+}
+
+/// A file holding `parts` one after another, each with padding around it.
+priv fn file_of(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = [0xcfu8, 0xfa, 0xed, 0xfe]
+    for p in parts {
+        for _ in 0..40 { out.push(0u8) }
+        for b in p { out.push(b) }
+    }
+    out
+}
+
+priv fn found(file: Vec<u8>) -> str {
+    match record_find(file.view_of()) {
+        .Found { record } => "found ${record.cone} ${record.entry}"
+        .Missing => "missing"
+        .Damaged => "damaged"
+        .Newer { version } => "newer $version"
+        .Several => "several"
+    }
+}
+
+test "a record is read back as it was written, and copies of it count once" {
+    let bytes = record_bytes(sample("cone1:aa"))
+    assert found(file_of([bytes.clone()])) == "found cone1:aa app.main"
+    assert found(file_of([bytes.clone(), bytes.clone()])) == "found cone1:aa app.main"
+    assert found(bytes) == "found cone1:aa app.main"
+}
+
+test "a file without one intact claim is never read as a claim" {
+    assert found([]) == "missing"
+    assert found(std.bytes.of_str("just some text, long enough to be searched")) == "missing"
+    let bytes = record_bytes(sample("cone1:aa"))
+    assert found(file_of([bytes.clone(), record_bytes(sample("cone1:bb"))])) == "several"
+    // Cut anywhere after its start, or with any one byte changed, it is damaged or unseen.
+    for keep in 16..bytes.len() {
+        std.r#test.assert_msg(found(bytes.slice(0, keep)) == "damaged", "kept $keep")
+    }
+    for at in 0..bytes.len() {
+        let changed = bytes.clone()
+        changed[at] = changed[at] ^ 1u8
+        std.r#test.assert_msg(found(changed) == if at < 16 { "missing" } else { "damaged" }, "byte $at")
+    }
+    let damaged = bytes.clone()
+    damaged[damaged.len() - 1] = damaged[damaged.len() - 1] ^ 1u8
+    assert found(file_of([bytes.clone(), damaged])) == "damaged"
+    let many: Vec<Vec<u8>> = [bytes.clone() for _ in 0..40]
+    assert found(file_of(many.view_of())) == "several"
+}
+
+test "a record from a later version is named as one, and a misshapen one is damaged" {
+    let text = std.bytes.of_str("something this compiler has never seen\n")
+    assert found(record_frame(2, text.view_of())) == "newer 2"
+    assert found(record_frame(0, text.view_of())) == "damaged"
+    assert found(record_frame(1, text.view_of())) == "damaged"
+    let neither = sample("")
+    assert found(record_bytes(neither)) == "damaged"
+    let none = Record { why: "a layout is missing", ..sample("") }
+    assert found(record_bytes(none)) == "found  app.main"
+    // The cone and the code come together or not at all.
+    assert found(record_bytes(Record { code: "", ..sample("cone1:aa") })) == "damaged"
+    assert found(record_bytes(Record { code: "cone1:cc", ..none.clone() })) == "damaged"
+    assert found(record_bytes(Record { why: "a layout is missing", ..sample("cone1:aa") })) == "damaged"
+}
+
+test "a value is kept to one line of printable ASCII" {
+    let odd = Record { entry: "a\n\u{1b}[31mb=c", ..sample("cone1:aa") }
+    assert found(record_bytes(odd)) == "found cone1:aa a??[31mb=c"
+    let long = Record { cc: "x".repeat(10000), ..sample("cone1:aa") }
+    assert found(record_bytes(long)) == "found cone1:aa app.main"
+}
+
+priv fn shape(bytes: Vec<u8>) -> FileShape { file_shape(bytes.view_of()) }
+
+priv fn le(mut out: Vec<u8>, v: u64, n: u64) { for k in 0..n { out.push(((v >> (k * 8)) & 255u64).to_u8()) } }
+
+/// A Mach-O file with one segment that says it holds `held` bytes from `off`.
+priv fn macho(off: u64, held: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    le(mut out, 0xfeedfacf, 4)
+    for _ in 0..3 { le(mut out, 0, 4) }
+    le(mut out, 1, 4)
+    le(mut out, 72, 4)
+    for _ in 0..2 { le(mut out, 0, 4) }
+    le(mut out, 25, 4)
+    le(mut out, 72, 4)
+    for _ in 0..4 { le(mut out, 0, 8) }
+    le(mut out, off, 8)
+    le(mut out, held, 8)
+    for _ in 0..2 { le(mut out, 0, 8) }
+    out
+}
+
+test "a file that is not a program, or is shorter than its headers say, is refused" {
+    assert shape([]) is .NotAProgram
+    assert shape(std.bytes.of_str("#!/bin/sh\necho hello\n")) is .NotAProgram
+    assert shape(macho(0, 100)) is .Program
+    assert shape([0xcau8, 0xfe, 0xba, 0xbe, 0, 0, 0, 2]) is .Universal
+    assert shape([0xcau8, 0xfe, 0xba, 0xbf, 0, 0, 0, 2]) is .Universal
+    // A Java class file.
+    assert shape([0xcau8, 0xfe, 0xba, 0xbe, 0, 0, 0, 65]) is .NotAProgram
+    assert shape(macho(0, 1000)) is .Cut
+    assert shape(macho(std.u64.MAX, 2)) is .Cut
+    assert shape(macho(2, std.u64.MAX)) is .Cut
+    let whole = macho(0, 100)
+    for keep in 4..100 { std.r#test.assert_msg(shape(whole.slice(0, keep)) is .Cut, "kept $keep") }
+    let elf: Vec<u8> = [0x7fu8, 0x45, 0x4c, 0x46, 2, 1, 1]
+    assert shape(elf) is .Cut
+    for _ in elf.len()..64 { elf.push(0u8) }
+    assert shape(elf) is .Program
+    elf[47] = 255u8
+    assert shape(elf) is .Cut
+    assert shape([0u8, 0x61, 0x73, 0x6d, 1, 0, 0, 0]) is .Program
+    assert shape([0u8, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 5, 0]) is .Cut
+    assert shape([0u8, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]) is .Cut
+}

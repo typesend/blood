@@ -1,0 +1,110 @@
+/// The object that puts a program's cone record in its executable (`compiler/cone/record.blood`).
+///
+/// The record is made from the closed program and linked beside it, so it is no part of what the
+/// cone hashes. Nothing reads it from inside the program: `blood cone --binary` finds its bytes in
+/// the file, and `@llvm.used` keeps the linker from dropping them.
+namespace blood.emit;
+
+priv const CONE_RECORD_SYMBOL: str = "__blood_cone_record"
+
+/// What a build knows that the closed program does not.
+pub struct ConeRecordBuild {
+    pub entry: str
+    pub compiler_id: str
+    pub build: str
+    pub cc: str
+}
+
+/// The cone and code of the program whose entry is unit `unit`, or why it has none.
+priv fn program_cone(mut disk: blood.drive_core.Disk, prog: blood.query.ClosedBundle, unit: u64, link: NativeLinkSpec) -> Result<(str, str), str> needs { std.os.Libc } {
+    let native: Option<blood.Hash> = try { native_cone_digest(mut disk, link)? } catch {
+        // The fault names files by their paths, which a record must not hold.
+        _ => return .Err("the C it links could not be followed")
+    }
+    let memo = blood.cone.Memo.new()
+    try {
+        let cones = blood.cone.cones_of(prog, [unit], mut memo)?
+        let whole = cones.root(prog, unit, native)?
+        let code = cones.code(unit) ?? fail blood.cone.Gap { reason: "its root is not in the program" }
+        .Ok((blood.cone.text(whole), blood.cone.text(code)))
+    } catch {
+        blood.cone.Gap { reason } => .Err(cone_record_why(reason))
+    }
+}
+
+/// `reason` without the symbol it starts from, which can name a source file.
+pub fn cone_record_why(reason: str) -> str {
+    let parts = reason.split(" reaches ")
+    if parts.len() < 2 { reason.clone() } else { "a function reaches ${parts[parts.len() - 1]}" }
+}
+
+/// A constant kept in the linked file, as one LLVM module. Every byte is `\XX`, so the text is
+/// ASCII whatever the record holds.
+priv fn render_cone_record_ll(target: str, record: Vec<u8>) -> str {
+    let out = "source_filename = \"blood\"\ntarget triple = \"${target}\"\n@${CONE_RECORD_SYMBOL} = private constant [${record.len()} x i8] c\""
+    let esc: Vec<u8> = []
+    for b in record {
+        esc.push(92u8)
+        esc.push(std.enc.hex_digit_in((b >> 4).to_u64(), std.enc.Case.Lower))
+        esc.push(std.enc.hex_digit_in((b & 15).to_u64(), std.enc.Case.Lower))
+    }
+    out.push(std.bytes.to_str(esc.view_of()) ?? "")
+    out.push("\"\n@llvm.used = appending global [1 x ptr] [ptr @${CONE_RECORD_SYMBOL}], section \"llvm.metadata\"\n")
+    out
+}
+
+/// Compiles the record of `prog` into `objs_dir` and returns the object to link, or `None` when
+/// `prog` is not a program with a `main`. A program without a cone still gets a record, which
+/// says why.
+pub fn cone_record_object(mut disk: blood.drive_core.Disk, prog: blood.query.ClosedBundle, made: ConeRecordBuild, link: NativeLinkSpec, cfg: EmitConfig, objs_dir: str) -> Option<str> needs { std.os.Libc } fails { EmitFault } {
+    let .Main { entry_unit, .. } = prog.entry else { return Option<str>.None }
+    let started = std.rt.monotonic_ns()
+    let (cone, code, why) = match program_cone(mut disk, prog, entry_unit, link) {
+        .Ok((cone, code)) => (cone, code, "")
+        .Err(why) => ("", "", why)
+    }
+    blood.drive_core.test_phase_trace("cone_record", started)
+    let record = blood.cone.record_bytes(blood.cone.Record {
+        cone, code, why, entry: made.entry.clone(), compiler: blood.BLOOD_VERSION.clone(), compiler_id: made.compiler_id.clone(),
+        target: prog.target.clone(), build: made.build.clone(), cc: made.cc.clone(),
+    })
+    let ll = render_cone_record_ll(prog.target, record)
+    let bytes_hex = emit_bytes_hex(ll)
+    let unit = EmittedUnit { name: "cone_record", ir: ll, key: blood.Hash.def(blood.zero_hash()), bytes_hex, shared: [] }
+    let obj_name = emit_shard_obj_name(cfg.cc, unit.bytes_hex)
+    let obj = emit_obj_path(objs_dir, cfg.cc, unit.bytes_hex)
+    let plan = EmitPlan { target: prog.target.clone(), units: [unit], hits: 0, renders: 1 }
+    let objs_fd: std.os.DirFd = emit_ensure_real_dir(objs_dir)?
+    defer std.os.DirFd.close_quiet(move objs_fd)
+    let compiled = compile_objects(plan, cfg, objs_dir)?
+    .Some(compiled.host_paths.get_cloned(obj_name) ?? obj)
+}
+
+/// The C compiler that turns this build into machine code, for the record: what it calls itself,
+/// which bytes it is, and its flags without warnings or any that name a path.
+pub fn cone_record_cc(cc_path: str, target: str, info: CcDigestInfo) -> str needs { std.os.Libc } fails { EmitFault } {
+    let out = ""
+    if info.backend is .LibLlvm {
+        if libllvm_locate() is .Some(loc) && tool_content(emit_toolchain_cache_dir(), loc.path, "libllvm") is .Some(content) {
+            out.push("libLLVM ${content.hex()[0u64..16u64]}, linked by ")
+        }
+    }
+    let target_flag = cc_compile_target_flag_with(target, blood.drive_core.env_text(MACOS_DEPLOYMENT_TARGET_ENV))
+    let (_, version, _) = probe_cc_version(emit_toolchain_cache_dir(), cc_path, target_flag)?
+    out.push(cone_record_driver(version))
+    out.push("; flags")
+    for i in 0..info.flags.len() {
+        let flag = info.flags[i].clone()
+        if flag.starts_with("-W") || flag.contains("/") || flag.contains("\\") || flag == "-isysroot" || flag == "--sysroot" { continue }
+        out.push(" $flag")
+    }
+    out
+}
+
+/// A probed version as one short line: its first line, then the hash of the program.
+priv fn cone_record_driver(version: str) -> str {
+    let lines = version.split("\n")
+    let out = lines[0].clone()
+    for line in lines { if line.starts_with("blake3:") && line.len() >= 23 { out.push(" ${line[7u64..23u64]}") } }
+    out
+}

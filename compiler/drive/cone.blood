@@ -7,7 +7,9 @@
 /// `--compare REF` hashes a git commit the same way and reports what differs (`cone_compare.blood`).
 namespace blood.drive;
 
-pub struct ConeRequest { pub targets: Vec<str>, pub compare: Option<str> = .None }
+/// `binary` is the file `--binary` names, `claim` what its record says once read, and `target` the
+/// triple it was built for when that is not this host.
+pub struct ConeRequest { pub targets: Vec<str>, pub compare: Option<str> = .None, pub binary: str = "", target: str = "", claim: Option<blood.cone.Record> = .None }
 
 /// One identified root. `cone` is what running it depends on; `code` leaves out the runtime and
 /// the C it links, so two functions with one `code` are the same function under two names.
@@ -122,7 +124,7 @@ priv fn cone_row(prog: blood.query.ClosedBundle, name: str, group: ConeGroup, mu
 
 fn exec_cone(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, req: ConeRequest, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     if req.compare is .Some(base) { return cone_compare(inv, root, identity, req, base, mut prof)? }
-    let side = ConeSide {}
+    let side = ConeSide { claim: req.claim.clone(), binary: req.binary.clone() }
     cone_read(inv, root, mut lib, identity, req.targets, mut prof, mut side)?
 }
 
@@ -262,6 +264,7 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
     }
     if side.keep { cone_uncoded(mut owner, names, ids, report.skipped, mut side) }
     side.done = true
+    if side.claim is .Some(claim) { return cone_claim_verdict(claim, report.cones.view_of(), report.skipped.view_of(), side.binary, identity.image.hex(), fmt) }
     cone_render(report, fmt)
 }
 
@@ -278,6 +281,8 @@ priv fn cone_fault(req: ConeRequest, move out: blood.diag.Rendered) -> blood.dia
 }
 
 pub fn dispatch_cone(inv: CliInvocation, req: ConeRequest, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
+    if req.binary != "" && req.compare is .Some(_) { return cone_error("two_questions", "--binary checks one file against the source here and --compare looks at two versions of the source; ask one at a time", inv.format) }
+    if req.binary != "" && req.claim is .None { return dispatch_cone_binary(inv, req, identity, mut prof) }
     let disk = blood.drive_core.system_disk()
     try {
         let (lib, root) = qv2_library(mut disk, inv, identity.image, mut prof)?
