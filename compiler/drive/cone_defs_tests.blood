@@ -94,6 +94,17 @@ test "a definition hash keeps what each name settled on in its place" {
     }
 }
 
+test "a variant written with empty braces is the variant written without" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "defn-braces")?
+        defer { std.os.remove_all(dir) ?? () }
+        let level = "pub enum Level { Low, High }\npub fn f<T>(t: T) -> Level { Level"
+        let bare = defs_of(dir, "$level.Low }\n")?
+        assert bare.starts_with(blood.cone.DEF_PREFIX) && defs_of(dir, "$level.Low {} }\n")? == bare
+        assert defs_moved(dir, "$level.Low {} }\n", "$level.High {} }\n")?
+    }
+}
+
 test "a function whose caller supplies a layer has a definition hash" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "defn-open")?
@@ -201,6 +212,54 @@ test "a quote's definition hash does not move when the store numbers its definit
         let edited = defs_quoting(dir, quoted.replace("x + 1", "x + 2"))?
         assert edited.starts_with(blood.cone.DEF_PREFIX) && edited != base
     }
+}
+
+test "a definition hash does not move with the order the store numbers a set in" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        // A failure set is kept in the order of the hashes in it, which each store makes anew. The
+        // error types stand far apart here, so that what comes before them changes that order.
+        let src = ""
+        for e in ["A", "B", "C", "D", "E", "F"] {
+            src = "${src}pub struct E$e {}\n"
+            for i in 0..90u64 { src = "${src}pub fn E${e}_$i() -> u64 { $i }\n" }
+        }
+        let fails_them = "fails { EA, EB, EC, ED, EE, EF }"
+        src = "${src}pub fn g(n: u64) -> u64 $fails_them { if n == 0 { fail EC {} }\n if n == 1 { fail EF {} }\n n }\n"
+        src = "${src}pub fn even(n: u64) -> u64 $fails_them { if n == 0 { g(n)? } else { odd(n - 1)? } }\n"
+        src = "${src}pub fn odd(n: u64) -> u64 $fails_them { if n == 0 { fail EB {} } else { third(n - 1)? } }\n"
+        src = "${src}pub fn third(n: u64) -> u64 $fails_them { if n == 0 { fail EA {} } else { even(n - 1)? + odd(n - 1)? } }\n"
+        src = "${src}pub fn f<T>(t: T, n: u64) -> u64 $fails_them { even(n)? }\n"
+        let first = std.os.temp_dir(sse_tmp(), "defn-set")?
+        defer { std.os.remove_all(first) ?? () }
+        let base = defs_of(first, src)?
+        std.r#test.assert_msg(base.starts_with(blood.cone.DEF_PREFIX), base)
+        for shift in [40u64, 130u64, 200u64] {
+            let dir = std.os.temp_dir(sse_tmp(), "defn-set")?
+            defer { std.os.remove_all(dir) ?? () }
+            let before = ""
+            for i in 0..shift { before = "${before}pub fn A_$i() -> u64 { $i }\n" }
+            assert defs_of(dir, "$before$src")? == base
+        }
+    }
+}
+
+test "a type counts where the checker lists it only when nothing named reaches it" {
+    let w = ConeDefWalk {}
+    let ids: Vec<blood_core.DefId> = [blood_core.DefId { hi: 7, lo: i } for i in 0..6u64]
+    for i in 0..ids.len() { w.ids.push(ids[i]); w.node_of.insert(ids[i], i) }
+    // 0 names 1, which names the type 4. 2 and 3 name each other, and only list the type 5.
+    w.reads = [
+        ConeDefRead { refs: [ids[1]], types: [ids[4], ids[5], ids[0]] },
+        ConeDefRead { loose: [ids[4]] },
+        ConeDefRead { refs: [ids[3]], types: [ids[5]] },
+        ConeDefRead { refs: [ids[2]], types: [ids[5]] },
+        ConeDefRead {},
+        ConeDefRead {},
+    ]
+    cone_def_settle(mut w)
+    assert w.reads[0].loose == [ids[5]] && w.reads[1].loose == [ids[4]]
+    assert w.reads[2].loose == [ids[5]] && w.reads[3].loose == [ids[5]]
+    for read in w.reads { assert read.types.len() == 0 }
 }
 
 test "a definition that names an unread one has no hash, and the rest keep theirs" {

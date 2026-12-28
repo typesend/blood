@@ -1,0 +1,15 @@
+namespace lab
+
+fn one(n: u64) -> u64 { n + 1 }
+
+fn two(n: u64) -> u64 { n * 2 }
+
+pub fn zz(n: u64) -> u64 { one(n) }
+
+pub fn mid(n: u64) -> u64 { two(n) }
+
+pub fn both(n: u64) -> u64 { zz(n) * 10 + mid(n) }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${both(3)}\n")?
+}

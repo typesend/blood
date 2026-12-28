@@ -5,14 +5,21 @@
 ///
 /// It needs no final code, so it covers what `run1:` cannot name: a generic function, one whose
 /// caller supplies a layer, and an impl. What is hashed of a definition is its stored form, for a
-/// `@derive` the form its deriver wrote, and a table of what each name in it settled on: a callee,
-/// an implementation, a constant, a type. A requirement the caller fills stays in the form as what
-/// it is: a trait bound and the operation called through it, or a service the body needs. The
-/// checked graphs are not hashed, since the checker makes them from all of this.
+/// `@derive` the form its deriver wrote, the definitions the form names, and those the checker
+/// found besides: a callee, an implementation, a constant. A requirement the caller fills stays in
+/// the form as what it is: a trait bound and the operation called through it, or a service the body
+/// needs. The checked graphs are not hashed, since the checker makes them from all of this. Nor is
+/// which types and traits the checker came across, where what is named reaches them anyway.
 ///
-/// The bytes are this compiler's own form of a definition, so a release that stores or checks code
-/// another way moves the hash. Types, traits, services and constants carry an identity made from
-/// their names, and fields, variants, operations and dot calls are stored by name.
+/// Nothing in it follows the order of anything in a store, so it does not depend on what else is
+/// stored. A set, such as a failure set, goes in the order of the forms of its members, and by name
+/// where two forms are alike; what the checker found goes by name. Those are dot-called methods and
+/// the like, which are held by name anyway. So renaming a function that is called by its path moves
+/// nothing, and renaming a method moves those that call it with a dot.
+///
+/// The bytes are this compiler's own form of a definition, so a release that stores code another way
+/// moves the hash. Types, traits, services and constants carry an identity made from their names,
+/// and fields, variants, operations and dot calls are stored by name.
 ///
 /// It follows everything a definition names, whether or not the code that runs would reach it, so
 /// it can move when behavior does not.
