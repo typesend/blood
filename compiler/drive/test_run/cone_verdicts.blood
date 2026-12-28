@@ -219,14 +219,31 @@ priv fn cone_verdict_unshared(why: str) needs { std.os.Libc } {
     provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(note) }
 }
 
-/// The cones of `prog`'s tests by definition.
-priv fn cone_verdict_cones(prog: blood.query.ClosedBundle, mut memo: blood.cone.Memo) -> Map<blood.ingest.Lineage, blood.Hash> fails { blood.cone.Gap } {
+/// The cones of `prog`'s tests by definition. A test that has none is left out, and said.
+priv fn cone_verdict_cones(prog: blood.query.ClosedBundle, mut memo: blood.cone.Memo) -> Map<blood.ingest.Lineage, blood.Hash> needs { std.os.Libc } fails { blood.cone.Gap } {
     let out: Map<blood.ingest.Lineage, blood.Hash> = Map.new()
     let .Tests { cases, .. } = prog.entry else { return out }
     let units: Vec<u64> = []
     for t in cases { units.push(prog.unit_by_id.lookup(t.unit_id) ?? fail blood.cone.Gap { reason: "a test is missing" }) }
-    let cones = blood.cone.cones_of(prog, units, mut memo)?
-    for i in 0..cases.len() { out.insert(cases[i].lin, cones.root(prog, units[i], .None)?) }
+    try {
+        let cones = blood.cone.cones_of(prog, units, mut memo)?
+        for i in 0..cases.len() { out.insert(cases[i].lin, cones.root(prog, units[i], .None)?) }
+    } catch {
+        blood.cone.Gap => {
+            // Something one test reaches cannot be followed: ask for each alone, so only the
+            // tests that reach it go unshared.
+            let why: Option<str> = .None
+            for i in 0..cases.len() {
+                try {
+                    let cones = blood.cone.cones_of(prog, [units[i]], mut memo)?
+                    out.insert(cases[i].lin, cones.root(prog, units[i], .None)?)
+                } catch {
+                    blood.cone.Gap { reason } => { why = .Some(reason) }
+                }
+            }
+            if why is .Some(reason) { cone_verdict_unshared(reason) }
+        }
+    }
     out
 }
 
