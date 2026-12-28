@@ -76,12 +76,12 @@ test "comparing tells an edit of a function from an edit of what it calls" {
 
         let same = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
         std.r#test.assert_msg(same.code == 0, same.text)
-        assert same.text.starts_with("nothing changed from HEAD: 6 with the same cone")
+        assert same.text.starts_with("nothing changed from HEAD: 6 unchanged")
 
         let renamed = cmp_sub(cmp_sub(CMP_BASE, "priv fn around", "// sums the sides\npriv fn rim"), "{ around(P", "{\n    rim(P")
         let out = cmp_edit(dir, root, renamed)?
         std.r#test.assert_msg(out.code == 0, out.text)
-        assert out.text.starts_with("renamed:\n  app.around -> app.rim\nnothing changed from HEAD: 5 with the same cone")
+        assert out.text.starts_with("renamed:\n  app.around -> app.rim\nnothing changed from HEAD: 5 unchanged")
 
         let callee = cmp_edit(dir, root, cmp_sub(CMP_BASE, "p.x * p.y", "p.x * p.y + 1"))?
         std.r#test.assert_msg(callee.code == 1, callee.text)
@@ -104,66 +104,128 @@ test "comparing tells an edit of a function from an edit of what it calls" {
     }
 }
 
-test "what has no cone is listed as one that can't be told, and a layer switch is the caller's own edit" {
+test "generic and caller-layer functions, impls and layers are compared by their definition" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
-        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-open")?
+        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-def")?
         defer { std.os.remove_all(dir) ?? () }
         let source = "namespace app
 pub service Clock { fn now() -> u64; }
 pub layer Early: Clock { fn now() -> u64 { 1 } }
 pub layer Late: Clock { fn now() -> u64 { 2 } }
+pub trait Name { fn name(x: Self) -> u64 }
+impl Name for u64 { fn name(x: Self) -> u64 { x } }
 pub fn same<T>(move x: T) -> T { x }
-priv fn read() -> u64 needs { Clock } { Clock.now() }
+priv fn base() -> u64 { 7 }
+pub fn based<T>(x: T) -> u64 { base() }
+pub fn read() -> u64 needs { Clock } { Clock.now() }
 pub fn timed(n: u64) -> u64 { provide { Early } { read() + same(n) } }
 "
         let root = cmp_repo(dir, source)
 
         let unedited = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
-        std.r#test.assert_msg(unedited.code == 3, unedited.text)
-        assert unedited.text.contains("can't tell:\n  app.read (open: its caller chooses the layers it runs with; its definition is unchanged)\n  app.same (generic: each instance has its own cone; its definition is unchanged)\nno change seen from HEAD in the 1 that could be compared; 2 can't be told\n")
-
-        let switched = cmp_edit(dir, root, cmp_sub(source, "provide { Early }", "provide { Late }"))?
-        std.r#test.assert_msg(switched.code == 1, switched.text)
-        assert switched.text.starts_with("changed, own code:\n  app.timed\n")
-
-        let inside = cmp_edit(dir, root, cmp_sub(source, "fn now() -> u64 { 1 }", "fn now() -> u64 { 3 }"))?
-        std.r#test.assert_msg(inside.code == 1, inside.text)
-        assert inside.text.starts_with("changed, only through what they call:\n  app.timed (through app.read)\n")
-        assert inside.text.contains("edited, effect can't be told:\n  app.Early (not a function or test)\n")
-    }
-}
-
-test "an edit to a generic or caller-layer function is a difference" {
-    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
-        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-edited")?
-        defer { std.os.remove_all(dir) ?? () }
-        let source = "namespace app
-pub service Clock { fn now() -> u64; }
-pub fn same<T>(move x: T) -> T { x }
-pub fn read() -> u64 needs { Clock } { Clock.now() }
-"
-        let root = cmp_repo(dir, source)
+        std.r#test.assert_msg(unedited.code == 0, unedited.text)
+        std.r#test.assert_msg(unedited.text.starts_with("nothing changed from HEAD: "), unedited.text)
 
         // Nothing calls either, so no cone moves.
         let generic = cmp_edit(dir, root, cmp_sub(source, "-> T { x }", "-> T { let y = x\n    y }"))?
         std.r#test.assert_msg(generic.code == 1, generic.text)
-        assert generic.text == "edited, effect can't be told:\n  app.same (generic: each instance has its own cone)\ncan't tell:\n  app.read (open: its caller chooses the layers it runs with; its definition is unchanged)\n0 changed, 1 edited, 0 added, 0 removed, 0 unchanged, 1 can't tell since HEAD\n"
+        std.r#test.assert_msg(generic.text.starts_with("changed, own code:\n  app.same\nchanged, only through what they call:\n  app.timed (through app.same)\n2 changed, 0 edited"), generic.text)
+
+        let commented = cmp_edit(dir, root, cmp_sub(source, "-> T { x }", "-> T {\n    // as given\n    x\n}"))?
+        std.r#test.assert_msg(commented.code == 0, commented.text)
+
+        let under = cmp_edit(dir, root, cmp_sub(source, "-> u64 { 7 }", "-> u64 { 8 }"))?
+        std.r#test.assert_msg(under.code == 1, under.text)
+        std.r#test.assert_msg(under.text.starts_with("changed, own code:\n  app.base\nchanged, only through what they call:\n  app.based (through app.base)\n2 changed"), under.text)
 
         let layered = cmp_edit(dir, root, cmp_sub(source, "{ Clock.now() }", "{ Clock.now() + 1 }"))?
-        std.r#test.assert_msg(layered.code == 1, layered.text)
-        assert layered.text.starts_with("edited, effect can't be told:\n  app.read (open: ")
+        std.r#test.assert_msg(layered.code == 1 && layered.text.contains("  app.read") && !layered.text.contains("can't tell:"), layered.text)
+
+        let layer = cmp_edit(dir, root, cmp_sub(source, "fn now() -> u64 { 1 }", "fn now() -> u64 { 3 }"))?
+        std.r#test.assert_msg(layer.code == 1 && layer.text.contains("app.Early") && !layer.text.contains("app.Late"), layer.text)
+
+        let implemented = cmp_edit(dir, root, cmp_sub(source, "-> u64 { x } }", "-> u64 { x + 1 } }"))?
+        std.r#test.assert_msg(implemented.code == 1 && implemented.text.starts_with("changed, "), implemented.text)
 
         // A function that stops being generic has a cone on one side only.
         let concrete = cmp_edit(dir, root, cmp_sub(source, "same<T>(move x: T) -> T", "same(move x: u64) -> u64"))?
-        std.r#test.assert_msg(concrete.code == 1, concrete.text)
-        assert concrete.text.starts_with("edited, effect can't be told:\n  app.same")
+        std.r#test.assert_msg(concrete.code == 1 && concrete.text.contains("  app.same") && !concrete.text.contains("can't tell:"), concrete.text)
 
-        let commented = cmp_edit(dir, root, cmp_sub(source, "-> T { x }", "-> T {\n    // as given\n    x\n}"))?
-        std.r#test.assert_msg(commented.code == 3, commented.text)
+        let renamed = cmp_edit(dir, root, cmp_sub(source, "pub fn same<T>(move x: T) -> T { x }\n", "pub fn kept<T>(move x: T) -> T { x }\n").replace("same(n)", "kept(n)"))?
+        std.r#test.assert_msg(renamed.code == 0 && renamed.text.starts_with("renamed:\n  app.same -> app.kept\n"), renamed.text)
 
         b2b_put(root, "lib.blood", cmp_sub(source, "-> T { x }", "-> T { let y = x\n    y }"))
         let json = cmp_at(root, "$dir/db", "HEAD", "app", .Json)?
-        std.r#test.assert_msg(json.code == 1 && json.text.contains("\"verdict\":\"changed\",\"changed\":[],\"edited\":[{\"name\":\"app.same\","), json.text)
+        std.r#test.assert_msg(json.code == 1 && json.text.contains("\"verdict\":\"changed\",\"changed\":[{\"name\":\"app.same\",\"own\":true,"), json.text)
+    }
+}
+
+/// A package whose C calls back `app.hook`, with a generic function that reaches the C.
+priv const CMP_C_PACKAGE: str = "Package { name: \"app\", ffi: Ffi { symbols: [\"magic\", \"hook\"], common: Link { c_sources: [\"m.c\"] } } }\n"
+priv const CMP_C_SOURCE: str = "namespace app
+extern service C { fn magic() -> i32 = \"magic\" }
+@export(\"hook\")
+pub fn hook() -> i32 { 1 }
+pub fn asks<T>(x: T) -> i32 needs { C } { C.magic() }
+pub fn main() { provide { C } { let _ = asks(1u64) } }
+"
+
+test "a change to linked C, or to a function it calls back, shows under a generic function" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-c-generic")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", CMP_C_PACKAGE)
+        b2b_put(root, "lib.blood", CMP_C_SOURCE)
+        b2b_put(root, "m.c", "int hook(void);\nint magic(void) { return hook(); }\n")
+        cmp_git(root, ["init", "-q"])
+        cmp_commit(root)
+
+        let same = cmp_at(root, "$dir/db", "HEAD", "app.asks", .Compact)?
+        std.r#test.assert_msg(same.code == 0, same.text)
+
+        b2b_put(root, "m.c", "int hook(void);\nint magic(void) { return hook() + 1; }\n")
+        let c = cmp_at(root, "$dir/db", "HEAD", "app.asks", .Compact)?
+        std.r#test.assert_msg(c.code == 1, c.text)
+        std.r#test.assert_msg(c.text.starts_with("linked C, the runtime or exported functions under these changed:\n  app.asks\n0 changed"), c.text)
+
+        b2b_put(root, "m.c", "int hook(void);\nint magic(void) { return hook(); }\n")
+        b2b_put(root, "lib.blood", cmp_sub(CMP_C_SOURCE, "-> i32 { 1 }", "-> i32 { 2 }"))
+        let hook = cmp_at(root, "$dir/db", "HEAD", "app.asks", .Compact)?
+        std.r#test.assert_msg(hook.code == 1, hook.text)
+        std.r#test.assert_msg(hook.text.starts_with("linked C, the runtime or exported functions under these changed:\n  app.asks\n"), hook.text)
+
+        b2b_put(root, "lib.blood", CMP_C_SOURCE)
+        std.sys.Fs.remove("$root/m.c")?
+        let unread = cmp_at(root, "$dir/db", "HEAD", "app.asks", .Compact)?
+        std.r#test.assert_msg(unread.code == 3, unread.text)
+        std.r#test.assert_msg(unread.text.starts_with("can't tell:\n  app.asks (cannot follow the C it links: "), unread.text)
+    }
+}
+
+@timeout(secs: 180)
+test "a definition hash is not held equal across two std libraries" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-std")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        std.sys.Fs.make_dir_all(root)?
+        drive_copy_std(root)?
+        b2b_put(root, "workspace.blood", "Workspace { members: [\"std\", \"app\"] }\n")
+        b2b_put(root, "app/package.blood", "Package { name: \"app\" }\n")
+        b2b_put(root, "app/lib.blood", "namespace app\npub fn same<T>(move x: T) -> T { x }\npub fn one() -> u64 { 1 }\n")
+        cmp_git(root, ["init", "-q"])
+        cmp_commit(root)
+
+        let same = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
+        std.r#test.assert_msg(same.code == 0, same.text)
+
+        let prelude = std.sys.Fs.read("$root/std/package.blood") ?? []
+        assert prelude.len() != 0
+        b2b_put(root, "std/added_for_the_test.blood", "namespace std\npub fn added_for_the_test() -> u64 { 1 }\n")
+        let other = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
+        std.r#test.assert_msg(other.code == 3, other.text)
+        std.r#test.assert_msg(other.text.starts_with("can't tell:\n  app.same (the std library differs between the two versions)\n"), other.text)
     }
 }
 

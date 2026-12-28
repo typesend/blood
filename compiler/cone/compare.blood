@@ -25,7 +25,14 @@ pub struct Function {
     /// a hash too, so `None` on a function with `code` means this could not be read.
     pub linked: Option<blood.Hash> = .None
     pub detail: Option<Detail> = .None
-    /// Why it has no `code`, or why `linked` could not be read.
+    /// The hash of its definition as written with all it names (`def1:`). It decides for two
+    /// versions that don't both have a `code`, such as a generic function.
+    pub def: Option<blood.Hash> = .None
+    /// `linked` for a pair that `def` decides: `def` leaves out linked C.
+    pub def_linked: Option<blood.Hash> = .None
+    /// `detail` for such a pair.
+    pub def_detail: Option<Detail> = .None
+    /// Why it has no hash, or why `linked` or `def_linked` could not be read.
     pub note: str = ""
     /// The hash of its definition as written. It only separates an edited definition that has no
     /// `code` from an untouched one; it is never a reason to call two things the same.
@@ -130,11 +137,11 @@ priv fn changed_callees(old: Detail, new: Detail) -> Vec<str> {
     out
 }
 
-/// The change between two versions of one function whose code differs.
-priv fn change_of(old: Function, new: Function) -> Change {
-    let out = Change { name: new.name.clone() }
-    let .Some(a) = old.detail.clone() else { return out }
-    let .Some(b) = new.detail.clone() else { return out }
+/// The change between two versions of one function whose code or definition differs.
+priv fn change_of(name: str, old: Option<Detail>, new: Option<Detail>) -> Change {
+    let out = Change { name: name.clone() }
+    let .Some(a) = old.clone() else { return out }
+    let .Some(b) = new.clone() else { return out }
     out.own = .Some(!a.own.eq(b.own) || !same_calls(a.calls, b.calls) || !same_loose(a.loose, b.loose))
     out.through = changed_callees(a, b)
     out
@@ -161,21 +168,41 @@ priv fn short_name(name: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
-/// Judge what runs beside functions matched by their code: `old[from]` became `new[to]`. Which
-/// became which may not be known, so each side is taken as a set. False when that could not be
-/// compared, and then each of `new[to]` is listed as unknown.
-priv fn beside(old: Vec<Function>, new: Vec<Function>, from: Vec<u64>, to: Vec<u64>, mut out: Comparison) -> bool {
+/// What finds a function that only its name moved: its code, else its definition as written.
+priv fn same_under_any_name(f: Function) -> Option<str> {
+    match (f.code, f.def) {
+        (.Some(code), _) => .Some(code.hex())
+        (.None, .Some(def)) => .Some("def ${def.hex()}")
+        (.None, .None) => .None
+    }
+}
+
+/// What the C part of `def_beside` and the rest are compared by.
+pub fn def_beside(native: Option<blood.Hash>, move called_back: Vec<blood.Hash>) -> blood.Hash {
+    let out: Vec<u8> = []
+    bind.Pack.pack(native, mut out.items)
+    // cache-key: order-independent: C may call exported functions in any order
+    sort_hashes(mut called_back)
+    bind.Pack.pack(called_back.len(), mut out.items)
+    for h in called_back { put_hash(mut out, h) }
+    definition_digest(out)
+}
+
+/// Judge what runs beside functions matched by their code, or `by_def` by their definition:
+/// `old[from]` became `new[to]`. Which became which may not be known, so each side is taken as a
+/// set. False when that could not be compared, and then each of `new[to]` is listed as unknown.
+priv fn beside(old: Vec<Function>, new: Vec<Function>, from: Vec<u64>, to: Vec<u64>, by_def: bool, mut out: Comparison) -> bool {
     let before = Set.new<str>()
     let after = Set.new<str>()
     let why: Vec<str> = []
     for i in from {
-        match old[i].linked {
+        match if by_def { old[i].def_linked } else { old[i].linked } {
             .Some(h) => { let _ = before.insert(h.hex()) }
             .None => why.push(old[i].note.clone())
         }
     }
     for j in to {
-        match new[j].linked {
+        match if by_def { new[j].def_linked } else { new[j].linked } {
             .Some(h) => { let _ = after.insert(h.hex()) }
             .None => why.push(new[j].note.clone())
         }
@@ -190,8 +217,8 @@ priv fn beside(old: Vec<Function>, new: Vec<Function>, from: Vec<u64>, to: Vec<u
     true
 }
 
-/// Positions of functions that only one side has, sharing one code.
-priv struct Moved { priv from: Vec<u64> = [], priv to: Vec<u64> = [] }
+/// Positions of functions that only one side has, sharing one code, or `by_def` one definition.
+priv struct Moved { priv from: Vec<u64> = [], priv to: Vec<u64> = [], priv by_def: bool = false }
 
 /// Pair `moved.from` with `moved.to`: first those that kept their short name, then the last two
 /// left. More than that is reported as one group, not guessed at.
@@ -209,7 +236,7 @@ priv fn pair_names(old: Vec<Function>, new: Vec<Function>, move moved: Moved, mu
         let _ = paired_from.insert(a[0])
         let _ = paired_to.insert(b[0])
         out.renamed.push(Rename { from: [old[a[0]].name.clone()], to: [new[b[0]].name.clone()] })
-        let _ = beside(old, new, [a[0]], [b[0]], mut out)
+        let _ = beside(old, new, [a[0]], [b[0]], moved.by_def, mut out)
     }
     let a = [i for i in moved.from if !paired_from.contains(i)]
     let b = [j for j in moved.to if !paired_to.contains(j)]
@@ -217,7 +244,7 @@ priv fn pair_names(old: Vec<Function>, new: Vec<Function>, move moved: Moved, mu
     else if b.len() == 0 { for i in a { out.removed.push(Entry { name: old[i].name.clone() }) } }
     else {
         out.renamed.push(Rename { from: [old[i].name.clone() for i in a], to: [new[j].name.clone() for j in b] })
-        let _ = beside(old, new, a, b, mut out)
+        let _ = beside(old, new, a, b, moved.by_def, mut out)
     }
 }
 
@@ -245,10 +272,14 @@ pub fn compare(old: Vec<Function>, new: Vec<Function>) -> Comparison {
             (.Some(i), .Some(j)) => {
                 let a = old[i]
                 let b = new[j]
-                match (a.code, b.code) {
-                    (.Some(x), .Some(y)) => {
-                        let read = beside(old, new, [i], [j], mut out)
-                        if !x.eq(y) { out.changed.push(change_of(a, b)) } else if read { out.unchanged += 1 }
+                match (a.code, b.code, a.def, b.def) {
+                    (.Some(x), .Some(y), _, _) => {
+                        let read = beside(old, new, [i], [j], false, mut out)
+                        if !x.eq(y) { out.changed.push(change_of(name, a.detail, b.detail)) } else if read { out.unchanged += 1 }
+                    }
+                    (_, _, .Some(x), .Some(y)) => {
+                        let read = beside(old, new, [i], [j], true, mut out)
+                        if !x.eq(y) { out.changed.push(change_of(name, a.def_detail, b.def_detail)) } else if read { out.unchanged += 1 }
                     }
                     _ => {
                         if a.linked is .Some(x) && b.linked is .Some(y) && !x.eq(y) { out.linked.push(name.clone()) }
@@ -263,19 +294,19 @@ pub fn compare(old: Vec<Function>, new: Vec<Function>) -> Comparison {
             (.Some(i), .None) => {
                 let a = old[i]
                 if a.only_if_edited { edited_gone.push(i) }
-                else if a.code is .Some(code) {
-                    let group = groups.remove(code.hex()) ?? Moved {}
+                else if same_under_any_name(a) is .Some(key) {
+                    let group = groups.remove(key) ?? Moved { by_def: a.code is .None }
                     group.from.push(i)
-                    groups.insert(code.hex(), move group)
+                    groups.insert(key.clone(), move group)
                 } else { out.removed.push(Entry { name: name.clone(), note: a.note.clone() }) }
             }
             (.None, .Some(j)) => {
                 let b = new[j]
                 if b.only_if_edited { edited_new.push(j) }
-                else if b.code is .Some(code) {
-                    let group = groups.remove(code.hex()) ?? Moved {}
+                else if same_under_any_name(b) is .Some(key) {
+                    let group = groups.remove(key) ?? Moved { by_def: b.code is .None }
                     group.to.push(j)
-                    groups.insert(code.hex(), move group)
+                    groups.insert(key.clone(), move group)
                 } else { out.added.push(Entry { name: name.clone(), note: b.note.clone() }) }
             }
             (.None, .None) => ()
@@ -283,7 +314,7 @@ pub fn compare(old: Vec<Function>, new: Vec<Function>) -> Comparison {
     }
     for code in groups.keys_view() {
         let group = groups.lookup(code) ?? continue
-        pair_names(old, new, Moved { from: group.from.clone(), to: group.to.clone() }, mut out)
+        pair_names(old, new, Moved { from: group.from.clone(), to: group.to.clone(), by_def: group.by_def }, mut out)
     }
     // A definition that only changed its name is not an edit, so it is left out.
     let matched = Set.new<u64>()

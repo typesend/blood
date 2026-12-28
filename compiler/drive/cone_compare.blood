@@ -4,13 +4,18 @@
 /// checkout, its index, its branch and its worktree list stay as they were. Each side is then
 /// hashed the way `blood cone` hashes it, and [[blood.cone.compare]] says what differs.
 ///
+/// Two functions that both have a cone are compared by it. Anything else with a definition hash,
+/// such as a generic function, a caller-layer one, an impl or a layer, is compared by that. A
+/// definition hash leaves out what runs beside the definition, so that is compared apart: the C its
+/// package links with the functions C can call back, and the std library where the checkout holds it.
+///
 /// Both sides read a new store of their own. A deriver can be handed what an earlier build left in
 /// a store (#8538), so a used store against a new one would report changes nobody made, and an
 /// explicit store can name another checkout (#1222).
 ///
 /// Exit codes: 0 nothing changed (renames are not changes), 1 something changed or was edited, 2
 /// nothing was compared, 3 no change was seen but some definitions can't be told: they have no
-/// cone, or their C can't be hashed.
+/// hash, their C can't be hashed, or the std library differs under a definition hash.
 namespace blood.drive;
 
 /// What reading one side leaves for the comparison. `keep` is false for a plain `blood cone`.
@@ -27,6 +32,10 @@ priv struct ConeSide {
     /// `--defs`: hash what was written and compile nothing.
     priv defs: bool = false
     priv functions: Vec<blood.cone.Function> = []
+    /// The definition hash of each selected definition, or why it has none.
+    priv written: Map<blood_core.DefName, ConeWritten> = Map.new()
+    /// The std library's sources where the checkout holds them, `None` when unreadable.
+    priv std: Option<blood.Hash> = .None
     /// Which targets named nothing here, by position.
     priv missing: Set<u64> = Set.new()
     /// Each target as it reads from any copy of the checkout.
@@ -34,6 +43,8 @@ priv struct ConeSide {
     /// What each definition of this side is called.
     priv named: Map<blood.ingest.Lineage, str> = Map.new()
 }
+
+priv const CONE_UNREAD: str = "no cone was read for it"
 
 @derive(std.Json)
 priv struct ConeCompareReport {
@@ -125,8 +136,28 @@ priv fn cone_definition(
     .Some(blood.cone.definition_digest(out))
 }
 
+priv fn cone_def_side(
+    defs: Vec<ConeDef>,
+    mut owner: blood.store_v2.Session,
+    disk: blood.drive_core.Disk,
+    lib: QueryStd,
+    sites: ImportSites,
+    staged: bool,
+    records: u64,
+    request: blood.query.QueryRequest,
+    mut side: ConeSide,
+    fmt: blood.diag.RenderFormat,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if defs.len() == 0 { return .Ok(()) }
+    match cone_def_values(defs, mut owner, disk, lib, sites, staged, records, request, fmt) {
+        .Ok(values) => for i in 0..defs.len() { side.written.insert(defs[i].name.clone(), values[i].clone()) }
+        .Err(refused) => return .Err(refused)
+    }
+    .Ok(())
+}
+
 /// Add every definition the targets named that no row stands for, so none drops out unseen, and
-/// give every one the hash of its definition as written.
+/// give each its definition hash, and the hash of its stored form for what has no other.
 priv fn cone_uncoded(
     mut owner: blood.store_v2.Session,
     names: Vec<blood_core.DefName>,
@@ -136,9 +167,6 @@ priv fn cone_uncoded(
 ) needs { std.sys.Fs } {
     let labelled = Map.with_capacity<str, blood_core.DefName>(names.len())
     for name in names { labelled.insert(cone_label(name), name.clone()) }
-    // The one place a definition without a cone enters a comparison. A `def1:` hash for generic
-    // and caller-layer functions goes here as its `code`, with `linked` saying what runs beside
-    // it, and it is then compared and paired like any other.
     for skip in skipped {
         side.functions.push(blood.cone.Function {
             name: skip.name.clone(),
@@ -146,19 +174,143 @@ priv fn cone_uncoded(
             only_if_edited: skip.reason == CONE_NOT_CODE || skip.reason == CONE_INTRINSIC,
         })
     }
-    // Text decides only where a side has no code, but the other side may be the one with it.
-    for i in 0..side.functions.len() {
-        let .Some(name) = labelled.get_view(side.functions[i].name) else { continue }
-        let .Some(id) = ids.lookup(name) else { continue }
-        let definition = cone_definition(mut owner, name, id, side.named)
-        side.functions[i].definition = definition
-    }
     let seen = Set.new<str>()
     for function in side.functions { let _ = seen.insert(function.name.clone()) }
     for name in names {
         let label = cone_label(name)
-        if !seen.contains(label) { side.functions.push(blood.cone.Function { name: move label, note: "no cone was read for it" }) }
+        if !seen.contains(label) { side.functions.push(blood.cone.Function { name: move label, note: CONE_UNREAD }) }
     }
+    // Text decides only where a side has no hash, but the other side may be the one with it.
+    for i in 0..side.functions.len() {
+        let .Some(name) = labelled.get_view(side.functions[i].name) else { continue }
+        if ids.lookup(name) is .Some(id) {
+            let definition = cone_definition(mut owner, name, id, side.named)
+            side.functions[i].definition = definition
+        }
+        let .Some(written) = side.written.get_cloned(name) else { continue }
+        side.functions[i].def = written.hash
+        side.functions[i].def_detail = written.detail.clone()
+        if side.functions[i].code is .None {
+            if written.hash is .Some(_) { side.functions[i].note = "" }
+            else if side.functions[i].note == CONE_UNREAD { side.functions[i].note = written.why.clone() }
+        }
+    }
+}
+
+/// What runs beside a definition of the package at `link` when `def` stands for it: the C it
+/// links, and the definitions of the functions that C can call back.
+priv fn cone_def_beside(
+    link: blood.drive_core.LinkSpec,
+    decls: [V2Decl],
+    ids: Map<blood_core.DefName, blood_core.DefId>,
+    mut owner: blood.store_v2.Session,
+    mut disk: blood.drive_core.Disk,
+    lib: QueryStd,
+    sites: ImportSites,
+    staged: bool,
+    records: u64,
+    request: blood.query.QueryRequest,
+    fmt: blood.diag.RenderFormat,
+) -> Result<Result<blood.Hash, str>, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let packages = link.ffi_packages.clone()
+    let symbols = link.native_callbacks.clone()
+    let native = try { blood.emit.native_cone_digest(mut disk, blood.emit.native_link_from_spec(link.clone()))? } catch {
+        fault => return .Ok(.Err("cannot follow the C it links: ${k2_emit_fault_label(fault)}"))
+    }
+    let called: Vec<ConeDef> = []
+    if symbols.len() != 0 {
+        for d in decls {
+            if !packages.contains(d.name.pkg) { continue }
+            let .Some(id) = ids.lookup(d.name) else { continue }
+            let .Ok(input) = qv2_member_form_result(mut owner, d.name, id) else { continue }
+            let def: Option<blood.Def> = try {
+                .Some(blood.ingest.hydrate_slot_def(input.form, input.targets)?)
+            } catch {
+                blood.Unsupported => .None
+                blood.drive_core.Corrupt => return .Err(cone_error("cone_gap", "a stored definition is corrupt", fmt))
+            }
+            let .Some(blood.Def { kind: .Fn { func }, .. }) = def else { continue }
+            if func.export_name is .Some(symbol) && symbols.contains(symbol) { called.push(ConeDef { name: d.name.clone(), id, kind: "fn" }) }
+        }
+    }
+    let hashes: Vec<blood.Hash> = []
+    if called.len() != 0 {
+        match cone_def_values(called, mut owner, disk, lib, sites, staged, records, request, fmt) {
+            .Ok(values) => for value in values {
+                let .Some(hash) = value.hash else { return .Ok(.Err("a function C can call back has ${value.why}")) }
+                hashes.push(hash)
+            }
+            .Err(refused) => return .Err(refused)
+        }
+    }
+    .Ok(.Ok(blood.cone.def_beside(native, move hashes)))
+}
+
+/// Give every function with a definition hash what runs beside it.
+priv fn cone_def_besides(
+    root: str,
+    decls: [V2Decl],
+    ids: Map<blood_core.DefName, blood_core.DefId>,
+    mut owner: blood.store_v2.Session,
+    mut disk: blood.drive_core.Disk,
+    lib: QueryStd,
+    sites: ImportSites,
+    staged: bool,
+    records: u64,
+    request: blood.query.QueryRequest,
+    mut side: ConeSide,
+    fmt: blood.diag.RenderFormat,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let raw = request.parameters.get_cloned(blood.query.close_target_key()) ?? return .Err(cone_error("cone_gap", "missing target", fmt))
+    let target = blood_core.unpacked<blood.query.CloseTarget>(raw) ?? return .Err(cone_error("cone_gap", "invalid target", fmt))
+    let paths = Map.new<str, str>()
+    for d in decls { paths.insert_str_view(blood.declared_join(d.name.ns, d.name.label), d.path.clone()) }
+    let resolver = blood.drive_core.PkgNativeResolver.new(root, .None)
+    // Files of one package link the same, so the C is read once for them.
+    let read = Map.new<str, Result<blood.Hash, str>>()
+    for i in 0..side.functions.len() {
+        if side.functions[i].def is .None { continue }
+        let .Some(path) = paths.get_cloned(side.functions[i].name) else { continue }
+        let link = try { resolver.resolve(mut disk, path, target.triple, true)? } catch {
+            err => return .Err(cone_error("cone_gap", qv2_workspace_fault_text(err), fmt))
+        }
+        let key: str = "${blood.cone.definition_digest(blood_core.packed(blood.emit.native_link_from_spec(link.clone()))).hex()} ${std.text.join(link.ffi_packages, ",")} ${std.text.join(link.native_callbacks, ",")}"
+        if !read.contains(key) {
+            match cone_def_beside(link, decls, ids, mut owner, mut disk, lib, sites, staged, records, request, fmt) {
+                .Ok(value) => read.insert(key.clone(), move value)
+                .Err(refused) => return .Err(refused)
+            }
+        }
+        match read.get_cloned(key) {
+            .Some(.Ok(hash)) => side.functions[i].def_linked = .Some(hash)
+            .Some(.Err(why)) => if side.functions[i].code is .None { side.functions[i].note = why.clone() }
+            .None => ()
+        }
+    }
+    .Ok(())
+}
+
+/// The sources of the std library the checkout at `root` holds. `def` does not follow the runtime
+/// the compiler adds, which is built from them. `None` when one can't be read.
+priv fn cone_std_digest(mut disk: blood.drive_core.Disk, root: str, program: blood.drive_core.PkgProgram) -> Option<blood.Hash> needs { std.os.Libc } {
+    let homes: Vec<str> = [meta.root.clone() for meta in program.pkgs if meta.name == "std"]
+    let files: Vec<str> = []
+    for f in program.files {
+        for home in homes {
+            if blood.pkg_root_holds(home, f.path) { files.push(f.path.clone()); break }
+        }
+    }
+    files.sort()
+    let out: Vec<u8> = []
+    for path in files {
+        let bytes = try { blood.drive_core.disk_read(mut disk, if path.starts_with("/") { path.clone() } else { "$root/$path" })? } catch {
+            std.NotFound => return .None
+            blood.drive_core.IoFailed { .. } => return .None
+        }
+        bind.Pack.pack(path, mut out.items)
+        bind.Pack.pack(blood.cone.definition_digest(bytes), mut out.items)
+    }
+    .Some(blood.cone.definition_digest(out))
 }
 
 /// Run git in `at` with nothing of the caller's environment or configuration that could move it.
@@ -245,7 +397,7 @@ priv fn cone_compare_text(c: blood.cone.Comparison, base: str) -> str {
     cone_section(mut out, "can't tell", [cone_entry_line(e) for e in c.unknown])
     let counts = "${c.changed.len()} changed, ${c.edited.len()} edited, ${c.added.len()} added, ${c.removed.len()} removed, ${c.unchanged} unchanged, ${c.unknown.len()} can't tell"
     match c.verdict() {
-        .Same => out.push("nothing changed from $base: ${c.unchanged} with the same cone (names and line numbers in crash messages may differ)\n")
+        .Same => out.push("nothing changed from $base: ${c.unchanged} unchanged (names and line numbers in crash messages may differ)\n")
         .Differs => out.push("$counts since $base\n")
         .Unsure => out.push("no change seen from $base in the ${c.unchanged} that could be compared; ${c.unknown.len()} can't be told\n")
     }
@@ -273,6 +425,11 @@ priv fn cone_side_refusal(name: str, side: ConeSide, inner: blood.diag.Rendered,
 /// `inv` reading a new store at `db`, whatever store it named.
 priv fn cone_own_store(inv: CliInvocation, db: str) -> CliInvocation {
     CliInvocation { db: db.clone(), db_explicit: true, branch: DRIVE_DEFAULT_BRANCH, branch_explicit: false, slot: .None, read_only_store: false, frozen: false, ..inv.clone() }
+}
+
+priv fn cone_other_std(mut function: blood.cone.Function) {
+    function.def_linked = .None
+    if function.code is .None && function.def is .Some(_) { function.note = "the std library differs between the two versions" }
 }
 
 fn cone_compare(inv: CliInvocation, root: str, identity: blood.emit.BinaryIdentity, req: ConeRequest, base: str, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
@@ -320,6 +477,12 @@ fn cone_compare(inv: CliInvocation, root: str, identity: blood.emit.BinaryIdenti
         if new.missing.contains(i) && old.missing.contains(i) {
             return cone_compare_refusal("not_found", "no definition named `${req.targets[i]}` in the working tree or in $old_name", fmt)
         }
+    }
+    // An equal `def` says nothing about two runtimes.
+    let one_std = match (old.std, new.std) { (.Some(a), .Some(b)) => a.eq(b), _ => false }
+    if !one_std {
+        for function in mut old.functions { cone_other_std(mut function) }
+        for function in mut new.functions { cone_other_std(mut function) }
     }
     let result = blood.cone.compare(std.mem.take(mut old.functions), std.mem.take(mut new.functions))
     cone_compare_render(result, base, commit.hash, fmt)

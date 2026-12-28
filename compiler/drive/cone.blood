@@ -52,7 +52,7 @@ priv fn cone_render(report: ConeReport, fmt: blood.diag.RenderFormat) -> blood.d
 }
 
 /// Sort the named definitions into roots to close, definitions to hash as written, and others.
-/// With `defs_only` nothing is closed.
+/// With `defs_only` nothing is closed. `every` hashes impls and layers as written too.
 priv fn cone_candidates(
     mut owner: blood.store_v2.Session,
     names: Vec<blood_core.DefName>,
@@ -62,6 +62,7 @@ priv fn cone_candidates(
     mut skipped: Vec<ConeSkip>,
     mut defs: Vec<ConeDef>,
     defs_only: bool,
+    every: bool,
 ) -> Result<Vec<ConeCandidate>, str> needs { std.sys.Fs } {
     let out: Vec<ConeCandidate> = []
     for name in names {
@@ -87,11 +88,11 @@ priv fn cone_candidates(
             blood.drive_core.Corrupt => return .Err("a stored definition is corrupt")
         }
         let reason = match def {
-            .Some(blood.Def { kind: .Impl { .. }, .. }) if defs_only => {
+            .Some(blood.Def { kind: .Impl { .. }, .. }) if defs_only || every => {
                 defs.push(ConeDef { name: name.clone(), id, kind: "impl" })
                 ""
             }
-            .Some(blood.Def { kind: .Layer { .. }, .. }) if defs_only => {
+            .Some(blood.Def { kind: .Layer { .. }, .. }) if defs_only || every => {
                 defs.push(ConeDef { name: name.clone(), id, kind: "layer" })
                 ""
             }
@@ -198,7 +199,7 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
 
     let report = ConeReport { cones: [], skipped: [] }
     let defs: Vec<ConeDef> = []
-    let candidates = match cone_candidates(mut owner, names, tests, ids, request.parameters, mut report.skipped, mut defs, side.defs) {
+    let candidates = match cone_candidates(mut owner, names, tests, ids, request.parameters, mut report.skipped, mut defs, side.defs, side.keep) {
         .Ok(value) => value
         .Err(why) => return qv2_b2b_host_fault(why, fmt)
     }
@@ -305,8 +306,13 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
     }
     // Before the definition hashes: a target that has no cone at all is still refused.
     if !side.keep && report.cones.len() == 0 && gap is .Some(refused) { return refused }
-    if cone_def_rows(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut report, fmt) is .Err(refused) { return refused }
-    if side.keep { cone_uncoded(mut owner, names, ids, report.skipped, mut side) }
+    // A comparison takes the definition hashes as values, not as rows.
+    if side.keep {
+        if cone_def_side(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut side, fmt) is .Err(refused) { return refused }
+        cone_uncoded(mut owner, names, ids, report.skipped, mut side)
+        if cone_def_besides(root, decls.view_of(), ids, mut owner, mut disk, lib, sites, staged, edits_len, defining, mut side, fmt) is .Err(refused) { return refused }
+        side.std = cone_std_digest(mut disk, root, program)
+    } else if cone_def_rows(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut report, fmt) is .Err(refused) { return refused }
     side.done = true
     if side.claim is .Some(claim) { return cone_claim_verdict(claim, report.cones.view_of(), report.skipped.view_of(), side.binary, identity.image.hex(), fmt) }
     cone_render(report, fmt)

@@ -223,3 +223,49 @@ priv fn cone_def_rows(
     if report.cones.len() == 0 && gap != "" { return .Err(cone_error("cone_gap", gap, fmt)) }
     .Ok(())
 }
+
+/// What `def1:` says about one definition.
+priv struct ConeWritten { priv hash: Option<blood.Hash> = .None, priv detail: Option<blood.cone.Detail> = .None, priv why: str = "" }
+
+/// What `def` says about node `n` for telling its own edit from an edit to what it names.
+priv fn cone_def_detail(w: ConeDefWalk, n: u64, hashes: Vec<Result<blood.Hash, u64>>) -> blood.cone.Detail {
+    let out = blood.cone.Detail { own: blood.cone.definition_digest(w.reads[n].own.clone()), calls: [], loose: [] }
+    for id in w.reads[n].refs {
+        let m = w.node_of.lookup(id) ?? continue
+        if m != n && hashes[m] is .Ok(code) { out.calls.push(blood.cone.Callee { key: w.reads[m].label.clone(), name: w.reads[m].label.clone(), code }) }
+    }
+    for id in w.reads[n].loose {
+        let m = w.node_of.lookup(id) ?? continue
+        if m != n && hashes[m] is .Ok(code) { out.loose.push(blood.cone.Callee { key: w.reads[m].label.clone(), name: w.reads[m].label.clone(), code }) }
+    }
+    out
+}
+
+/// The `def1:` of each of `defs`, or why it has none.
+priv fn cone_def_values(
+    defs: Vec<ConeDef>,
+    mut owner: blood.store_v2.Session,
+    disk: blood.drive_core.Disk,
+    lib: QueryStd,
+    sites: ImportSites,
+    staged: bool,
+    records: u64,
+    request: blood.query.QueryRequest,
+    fmt: blood.diag.RenderFormat,
+) -> Result<Vec<ConeWritten>, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let w = ConeDefWalk {}
+    for d in defs { let _ = w.node(d.id) }
+    if cone_def_walk(mut owner, disk, lib, sites, staged, records, request, mut w, fmt) is .Err(refused) { return .Err(refused) }
+    let hashes = try { w.hashes()? } catch {
+        blood.cone.Gap { reason } => return .Err(cone_error("cone_gap", "no definition hash: $reason", fmt))
+    }
+    let out: Vec<ConeWritten> = []
+    for d in defs {
+        let n = w.node_of.lookup(d.id) ?? 0
+        match hashes[n] {
+            .Ok(hash) => out.push(ConeWritten { hash: .Some(hash), detail: .Some(cone_def_detail(w, n, hashes)) })
+            .Err(cause) => out.push(ConeWritten { why: w.why(n, cause) })
+        }
+    }
+    .Ok(out)
+}
