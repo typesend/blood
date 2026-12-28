@@ -141,7 +141,7 @@ priv fn cone_uncoded(
         side.functions.push(blood.cone.Function {
             name: skip.name.clone(),
             note: skip.reason.clone(),
-            only_if_edited: skip.reason != CONE_GENERIC && skip.reason != CONE_OPEN,
+            only_if_edited: skip.reason == CONE_NOT_CODE || skip.reason == CONE_INTRINSIC,
         })
     }
     // Text decides only where a side has no code, but the other side may be the one with it.

@@ -33,6 +33,7 @@ priv struct ConeGroup { priv names: Vec<blood_core.DefName>, priv native: Option
 priv const CONE_GENERIC: str = "generic: each instance has its own cone"
 priv const CONE_OPEN: str = "open: its caller chooses the layers it runs with"
 priv const CONE_NOT_CODE: str = "not a function or test"
+priv const CONE_INTRINSIC: str = "intrinsic: the compiler supplies its code"
 
 priv fn cone_error(kind: str, message: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
     qv2_b2b_refusal("cone", kind, message, fmt)
@@ -81,7 +82,7 @@ priv fn cone_candidates(
         }
         let reason = match def {
             .Some(blood.Def { kind: .Fn { func }, .. }) => {
-                if func.intrinsic is .Some { "intrinsic: the compiler supplies its code" }
+                if func.intrinsic is .Some { CONE_INTRINSIC }
                 else if func.type_params.len() != 0 { CONE_GENERIC }
                 else {
                     let wired = blood.query.entry_root_wires(func.params.len(), func.export_name is .Some)
@@ -210,6 +211,9 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
     // closed alone. Every other package shares one session.
     let plain: Vec<blood_core.DefName> = []
     let groups: Vec<ConeGroup> = []
+    // The first thing that could not be followed. It is the answer only when nothing else is: one
+    // function without a cone must not cost a package the others.
+    let gap: Option<blood.diag.Rendered> = .None
     for pkg in by_pkg.keys_view() {
         let wanted = by_pkg.lookup(pkg) ?? []
         let probe = request.clone()
@@ -227,12 +231,16 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
             native = try { blood.emit.native_cone_digest(mut disk, r.native)? } catch {
                 fault => {
                     let why = "cannot follow the C `${r.name}` links: ${k2_emit_fault_label(fault)}"
-                    if !side.keep { return cone_error("native_unread", why, fmt) }
+                    if gap is .None { gap = .Some(cone_error("native_unread", why, fmt)) }
                     unread = why
                     Option<blood.Hash>.None
                 }
             }
             spec = move this
+        }
+        if unread != "" && !side.keep {
+            for name in wanted { report.skipped.push(ConeSkip { name: cone_label(name), reason: unread.clone() }) }
+            continue
         }
         if native is .None && unread == "" { for name in wanted { plain.push(name.clone()) } }
         else { groups.push(ConeGroup { names: wanted, native, unread }) }
@@ -256,7 +264,11 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
             let prog = try { cs.closed(r.product)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .Cone)
             let row = try { cone_row(prog, r.name, group, mut memo, mut side)? } catch {
-                blood.cone.Gap { reason } => return cone_error("cone_gap", "`${r.name}` has no cone: $reason", fmt)
+                blood.cone.Gap { reason } => {
+                    if gap is .None { gap = .Some(cone_error("cone_gap", "`${r.name}` has no cone: $reason", fmt)) }
+                    report.skipped.push(ConeSkip { name: r.name.clone(), reason })
+                    continue
+                }
             }
             report.cones.push(row)
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .Prepare)
@@ -264,6 +276,7 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
     }
     if side.keep { cone_uncoded(mut owner, names, ids, report.skipped, mut side) }
     side.done = true
+    if !side.keep && report.cones.len() == 0 && gap is .Some(refused) { return refused }
     if side.claim is .Some(claim) { return cone_claim_verdict(claim, report.cones.view_of(), report.skipped.view_of(), side.binary, identity.image.hex(), fmt) }
     cone_render(report, fmt)
 }

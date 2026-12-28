@@ -99,5 +99,9 @@ test "a function that quotes a definition is refused, and so is its caller" {
         let refused = cone_at(dir, "$dir/db", "app.go")?.text
         assert refused.contains("has no cone: a function quotes a definition that the program names only by the store's id for it")
         assert cone_at(dir, "$dir/db", "app.plain")?.text.starts_with(blood.cone.CONE_PREFIX)
+        // Asked for together, the ones that can be hashed are, and the others say why not.
+        let all = cone_at(dir, "$dir/db", "app")?
+        std.r#test.assert_msg(all.code == 0 && all.text.contains("  app.plain\n") && all.text.contains("  app.yes\n"), all.text)
+        assert all.text.contains("  app.go (a function quotes a definition") && all.text.contains("  app.see (a function quotes a definition")
     }
 }
