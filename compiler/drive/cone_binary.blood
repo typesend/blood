@@ -10,6 +10,8 @@ priv const CONE_BINARY_LIMIT: u64 = 1u64 << 30
 
 priv const CONE_BINARY_CLAIM: str = "A record is a claim, not proof: anyone can write any hash into a file."
 
+priv const CONE_BINARY_DIFFERENCE: str = "Different bytes do not prove tampering: the C compiler, linker, SDK, paths that C code puts in the binary, a PGO profile and the output file's name all change them."
+
 @derive(std.Json)
 priv struct ConeClaimReport {
     schema_version: u64 = 1
@@ -78,7 +80,8 @@ priv fn cone_shell_word(s: str) -> str {
 }
 
 /// The command that builds `name` as the record describes, under the file's own name, or `None`
-/// when the record's flags are not ones to paste.
+/// when the record's flags are not ones to paste. It takes a new store, because what an old one
+/// remembers of earlier builds can change release code.
 priv fn cone_rebuild(claim: blood.cone.Record, name: str, path: str) -> Option<str> {
     let parts = path.split("/")
     let out = cone_shell_word("rebuilt/${parts[parts.len() - 1]}")
@@ -92,7 +95,7 @@ priv fn cone_rebuild(claim: blood.cone.Record, name: str, path: str) -> Option<s
         if !cone_plain(claim.target) { return .None }
         flags.push(" --target ${claim.target}")
     }
-    .Some("blood build $name -o $out${flags.replace(" --pgo use", " --pgo use=PROFILE")} && shasum -a 256 $out ${cone_shell_word(path)}")
+    .Some("blood build $name -o $out --db \"$$(mktemp -d)/store\"${flags.replace(" --pgo use", " --pgo use=PROFILE")} && shasum -a 256 $out ${cone_shell_word(path)}")
 }
 
 priv fn cone_claim_render(report: ConeClaimReport, text: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
@@ -117,10 +120,10 @@ priv fn cone_claim_verdict(claim: blood.cone.Record, rows: [ConeRow], skipped: [
     let lines = "  binary claims  ${claim.cone}\n  `${rows[0].name}`  $here\n"
     if here == claim.cone {
         let how = match cone_rebuild(claim, rows[0].name, path) {
-            .Some(command) => "To prove it, rebuild here and compare the bytes:\n  $command"
-            .None => "To prove it, rebuild here with the build flags the record names and compare the bytes."
+            .Some(command) => "To prove it, rebuild here from a new store and compare the bytes:\n  $command"
+            .None => "To prove it, rebuild here from a new store, with the build flags the record names, and compare the bytes."
         }
-        let note = if same_compiler { "$how\nThe bytes also depend on the C compiler, linker and SDK, and on the output file's name." }
+        let note = if same_compiler { "$how\n$CONE_BINARY_DIFFERENCE" }
             else if claim.compiler_id == "" { "$other $how" }
             else { "$other A rebuild here is not expected to give the same bytes; to prove the claim, rebuild with that compiler." }
         let text = "match: $path claims to be the code that `${rows[0].name}` is here\n$lines$CONE_BINARY_CLAIM\n$note\n"

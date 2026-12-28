@@ -130,7 +130,7 @@ test "a mismatch under another compiler proves nothing, and a match is still onl
     let claim = blood.cone.Record { cone: "cone1:aa", code: "cone1:cc", why: "", entry: "app.main", compiler: "0.0.1", compiler_id: "one", target: blood.drive_core.host_target_triple(), build: "--release --opt 2", cc: "c" }
     let rows: Vec<ConeRow> = [ConeRow { name: "app.main", kind: "fn", cone: "cone1:aa", code: "cone1:cc" }]
     let same = cone_claim_verdict(claim, rows.view_of(), [], "out/tool", "one", .Compact)
-    std.r#test.assert_msg(same.code == 0 && same.text.contains("claim, not proof") && same.text.contains("blood build app.main -o rebuilt/tool --opt 2 &&"), "${same.text}")
+    std.r#test.assert_msg(same.code == 0 && same.text.contains("claim, not proof") && same.text.contains("blood build app.main -o rebuilt/tool --db \"$$(mktemp -d)/store\" --opt 2 &&") && same.text.contains("do not prove tampering"), "${same.text}")
     let other = cone_claim_verdict(claim, rows.view_of(), [], "out/tool", "two", .Compact)
     std.r#test.assert_msg(other.code == 0 && other.text.contains("not expected to give the same bytes"), "${other.text}")
     rows[0].cone = "cone1:bb"
