@@ -57,6 +57,22 @@ test "editing a C source or a header it includes moves the cone" {
     }
 }
 
+test "C that reads a file the cone cannot follow is refused, naming the source" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-incbin")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", ffi: Ffi { symbols: [\"magic\"], common: Link { c_sources: [\"m.c\"] } } }\n")
+        b2b_put(root, "lib.blood", "namespace app\nextern service C { fn magic() -> i32 = \"magic\" }\npub fn main() { provide { C } { let _ = C.magic() } }\n")
+        b2b_put(root, "data.bin", "A")
+        b2b_put(root, "m.c", "__asm__(\".const\\n.incbin \\\"$root/data.bin\\\"\\n.text\\n\");\nint magic(void) { return 1; }\n")
+        let out = cone_at(root, "$dir/db", "app.main")?
+        assert out.code != 0
+        assert out.text.contains("cannot follow the C `app.main` links: ")
+        assert out.text.contains("m.c: it or a header has inline assembly that may read a file")
+    }
+}
+
 test "a generic function is reported as having no cone of its own" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "cone-generic")?

@@ -6,10 +6,11 @@ priv const NATIVE_CONE_DOMAIN: str = "blood.cone.native.v1"
 
 /// Everything `link` compiles or links beside Blood code, or `None` when it names nothing.
 ///
-/// Covers each C source and every header and `#embed` file it reaches (the walk `--emit-ir` stages
-/// a portable build from, which refuses an include it cannot follow), the flags each compiles
-/// under, and the bytes of every library found in the package's own `lib_dirs`. A library only the
-/// system provides is known by name alone: the host decides what it holds.
+/// Covers each C source and every header and `#embed` file of the package it reaches (the walk
+/// `--emit-ir` stages a portable build from), the flags each compiles under, and the bytes of every
+/// library found in the package's own `lib_dirs`. C that reads anything else but the host's fails
+/// (`native_cone_check`). System headers are not hashed, and a library only the system provides is
+/// known by name alone: the host decides what both hold.
 ///
 /// Sources keep their package-relative paths, because C can observe them; no absolute path enters.
 pub fn native_cone_digest(mut disk: blood.drive_core.Disk, link: NativeLinkSpec) -> Option<blood.Hash> needs { std.os.Libc } fails { EmitFault } {
@@ -19,6 +20,7 @@ pub fn native_cone_digest(mut disk: blood.drive_core.Disk, link: NativeLinkSpec)
     }
     let plan = emit_ir_prepare_native(mut disk, link)?
     let collected = emit_ir_collect_native(mut disk, link.c_sources, plan)?
+    native_cone_check(mut disk, link, collected.files)?
     let out: Vec<u8> = []
     let files: Vec<(str, blood.Hash)> = [(f.rel.clone(), blood.digest(NATIVE_CONE_DOMAIN, f.bytes.view_of())) for f in collected.files]
     // cache-key: order-independent: a file is named by its path; `sources` below keeps link order
@@ -41,6 +43,7 @@ pub fn native_cone_digest(mut disk: blood.drive_core.Disk, link: NativeLinkSpec)
                         std.NotFound => continue
                         blood.drive_core.IoFailed { path, code } => fail EmitFault.Io { op: .Read, code, path }
                     }
+                    native_cone_check_lib("$dir/$name", bytes)?
                     bind.Pack.pack(name, mut out.items)
                     bind.Pack.pack(blood.digest(NATIVE_CONE_DOMAIN, bytes.view_of()), mut out.items)
                 }

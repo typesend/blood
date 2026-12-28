@@ -1,0 +1,118 @@
+/// `native_cone_digest` covers the C a package reads, or says which source it cannot cover.
+namespace blood.emit
+
+/// `hashed`, or why `link` was refused, without the scratch directory in front.
+priv fn nct_answer(mut disk: blood.drive_core.Disk, dir: str, link: NativeLinkSpec) -> str needs { std.os.Libc } fails { EmitFault } {
+    try {
+        let _ = native_cone_digest(mut disk, link)?
+        "hashed"
+    } catch {
+        // Clang spells a file it opened by `#embed` through macOS's `/private/var` symlink.
+        EmitFault.BodyGap { item, reason } => "${item.replace("$dir/", "")}: ${reason.replace("/private/var/", "/var/")}"
+        fault => fail fault
+    }
+}
+
+/// `nct_answer` for a package whose one source is `m.c` with `body`, beside the files `beside`.
+priv fn nct_c(mut disk: blood.drive_core.Disk, root: str, name: str, body: str, beside: Vec<(str, str)>) -> str needs { std.os.Libc } fails { std.os.Errno, EmitFault } {
+    let dir = "$root/$name"
+    std.os.mkdir_all("$dir/inc")?
+    std.os.mkdir_all("$dir/next")?
+    for (file, text) in beside { npt_write("$dir/$file", text)? }
+    npt_write("$dir/m.c", "$body\n")?
+    nct_answer(mut disk, dir, NativeLinkSpec { c_sources: ["$dir/m.c"], include_dirs: ["$dir/inc", "$dir/next"] })?
+}
+
+test "ordinary C is hashed, symbol labels and empty barriers included" {
+    provide { std.os.Libc } {
+        let root = npt_scratch()?
+        defer { std.os.remove_all(root) ?? () }
+        let disk = blood.drive_core.system_disk()
+        npt_write("$root/w.c", "int f(void) { return 1; }\n")?
+        let strict = NativeLinkSpec { c_sources: ["$root/w.c"], c_flags: ["-Werror", "-Wall"] }
+        assert nct_answer(mut disk, root, strict)? == "hashed"
+        let plain = "#include <assert.h>\n#include <stdio.h>\nint f(int x) { assert(x); return puts(\"a\"); }"
+        assert nct_c(mut disk, root, "plain", plain, [])? == "hashed"
+        let asm = "extern int g(void) __asm__(\"_\" \"getpid\");\nvoid f(void) { __asm__ __volatile__(\"\" ::: \"memory\"); }"
+        assert nct_c(mut disk, root, "asm", asm, [])? == "hashed"
+        // Absent files are not read, and an unused macro is not expanded.
+        let guarded = "#if __has_include(\"no.h\")\nint x;\n#endif\n#ifdef NEVER\nconst char *d = __DATE__;\n#endif\nint f(void) { return 1; }"
+        assert nct_c(mut disk, root, "guarded", guarded, [])? == "hashed"
+    }
+}
+
+test "inline assembly that reads a file is refused, wherever it is written" {
+    provide { std.os.Libc } {
+        let root = npt_scratch()?
+        defer { std.os.remove_all(root) ?? () }
+        let disk = blood.drive_core.system_disk()
+        let want = "m.c: it or a header has inline assembly that may read a file (`.incbin`, `.include`); only symbol names and empty barriers can be checked"
+        npt_write("$root/x.s", "")?
+        let incbin = "__asm__(\".const\\n.incbin \\\"$root/x.s\\\"\\n.text\\n\");"
+        let include = "__asm__(\".include \\\"$root/x.s\\\"\");"
+        assert nct_c(mut disk, root, "incbin", incbin, [])? == want
+        assert nct_c(mut disk, root, "include", include, [])? == want
+        assert nct_c(mut disk, root, "header", "#include \"h.h\"", [("h.h", "$incbin\n")])? == want
+        assert nct_c(mut disk, root, "macro", "#define J(a) a##sm__\nJ(__a)(\".include \\\"$root/x.s\\\"\");", [])? == want
+        assert nct_c(mut disk, root, "release", "#ifdef __OPTIMIZE__\n$include\n#endif", [])? == want
+        assert nct_c(mut disk, root, "test", "#ifndef __OPTIMIZE__\n$include\n#endif", [])? == want
+        npt_write("$root/m.S", "\n")?
+        assert nct_answer(mut disk, root, NativeLinkSpec { c_sources: ["$root/m.S"] })? == "m.S: only a `.c` or `.m` source with no flag that rewrites preprocessing or assembly can be checked"
+    }
+}
+
+/// The refusal for `file` of package `name`, which only Clang found.
+priv fn nct_missed(root: str, name: str, file: str) -> str {
+    "m.c: it reads `$root/$name/$file`, which the cone's walk did not follow (a computed or unusual `#include` or `#embed`, or `__has_include`)"
+}
+
+test "a file Clang opens that the walk does not follow is refused" {
+    provide { std.os.Libc } {
+        let root = npt_scratch()?
+        defer { std.os.remove_all(root) ?? () }
+        let disk = blood.drive_core.system_disk()
+        let value: Vec<(str, str)> = [("v.h", "#define V 1\n")]
+        assert nct_c(mut disk, root, "computed", "#define H \"v.h\"\n#include H", value)? == nct_missed(root, "computed", "v.h")
+        assert nct_c(mut disk, root, "digraph", "%:include \"v.h\"", value)? == nct_missed(root, "digraph", "v.h")
+        assert nct_c(mut disk, root, "has", "#if __has_include(\"v.h\")\nint v;\n#endif", [("v.h", "")])? == nct_missed(root, "has", "v.h")
+        let next: Vec<(str, str)> = [("inc/v.h", "#include_next <v.h>\n"), ("next/v.h", "#define V 1\n")]
+        assert nct_c(mut disk, root, "next", "#include <v.h>", next)? == nct_missed(root, "next", "next/v.h")
+        let embed = "#define R \"r.bin\"\nstatic const unsigned char b[] = {\n#embed R\n};"
+        assert nct_c(mut disk, root, "embed", embed, [("r.bin", "1")])? == nct_missed(root, "embed", "r.bin")
+        // Clang calls this one a system header: `stdio.h` includes it.
+        let shadow: Vec<(str, str)> = [("inc/Availability.h", "#define V 1\n#include_next <Availability.h>\n")]
+        assert nct_c(mut disk, root, "shadow", "#include <stdio.h>\nint f(void) { return V; }", shadow)? == nct_missed(root, "shadow", "inc/Availability.h")
+    }
+}
+
+test "clock macros, __FILE__ and pragma comment are refused" {
+    provide { std.os.Libc } {
+        let root = npt_scratch()?
+        defer { std.os.remove_all(root) ?? () }
+        let disk = blood.drive_core.system_disk()
+        let mute = "#pragma clang diagnostic ignored \"-Wdate-time\"\n"
+        for (name, word) in [("date", "__DATE__"), ("time", "__TIME__"), ("stamp", "__TIMESTAMP__")] {
+            assert nct_c(mut disk, root, name, "${mute}const char *d = $word;", [])? == "m.c: it uses `__DATE__`, `__TIME__` or `__TIMESTAMP__`, so it differs between builds"
+        }
+        assert nct_c(mut disk, root, "file", "const char *f = __FILE__;", [])? == "m.c: `__FILE__` differs between checkouts"
+        npt_write("$root/w.c", "const char *f = WHERE;\n")?
+        let defined = NativeLinkSpec { c_sources: ["$root/w.c"], c_flags: ["-DWHERE=__FILE__"] }
+        assert nct_answer(mut disk, root, defined)? == "w.c: the flag `-DWHERE=__FILE__` names a path that differs between checkouts"
+        assert nct_c(mut disk, root, "lib", "_Pragma(\"comment(lib, \\\"z\\\")\")\nint x;", [])? == "m.c: `#pragma comment` can link a library the cone does not hash; name it in `libs`"
+    }
+}
+
+test "a library the cone would not hash is refused" {
+    provide { std.os.Libc } {
+        let root = npt_scratch()?
+        defer { std.os.remove_all(root) ?? () }
+        let disk = blood.drive_core.system_disk()
+        let via_flag = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: ["z"], ld_flags: ["-Lvendor"] } }
+        assert nct_answer(mut disk, root, via_flag)? == "-Lvendor: the cone only hashes libraries found through `lib_dirs`"
+        let host = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: ["z"], ld_flags: ["-L/usr/local/lib"] } }
+        assert nct_answer(mut disk, root, host)? == "hashed"
+        npt_write("$root/libz.a", "INPUT(libother.a)\n")?
+        let script = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: ["z"], lib_dirs: [root.clone()] } }
+        assert nct_answer(mut disk, root, script)? == "libz.a: it is a linker script or a thin archive, which names files the cone does not hash"
+    }
+}

@@ -1,0 +1,143 @@
+/// What `native_cone_digest` cannot hash, refused. The digest's walk reads C itself; this holds it
+/// to what Clang reports, so a digest built from Clang's own list of files would replace both.
+namespace blood.emit;
+
+/// Where a file Clang opened is the host's rather than the package's: system headers, the SDK and
+/// Clang's own. A path here is still the package's when it sits beside one of its C sources.
+priv const NATIVE_CONE_HOST: [str; 5] = ["/usr/", "/Library/Developer/", "/Applications/", "/opt/homebrew/", "/nix/store/"]
+
+/// What `__DATE__`, `__TIME__` and `__TIMESTAMP__` expand to when the digest preprocesses C, so
+/// one that is used shows up in the output however its warning is muted.
+priv const NATIVE_CONE_CLOCK: str = "blood_cone_clock"
+
+/// Refuse C whose behaviour can depend on a byte that is not in `files`, the walk's own list.
+///
+/// Clang preprocesses each source as a test build and as a release build would, and each answer the
+/// digest cannot back is an error naming the source: inline assembly that may read a file (the
+/// scanner the object cache uses), a file Clang opened outside `NATIVE_CONE_HOST` that the walk did
+/// not follow, `#pragma comment(lib, ..)`, and the clock macros. The package's own files may not
+/// name `__FILE__`, and `ld_flags` may not add a library directory of its own.
+priv fn native_cone_check(mut disk: blood.drive_core.Disk, link: NativeLinkSpec, files: Vec<StagedFile>) needs { std.os.Libc } fails { EmitFault } {
+    for f in link.inputs.ld_flags {
+        if f.starts_with("-L") && !blood.drive_core.pkg_system_dir(f[2u64..f.len()]) {
+            native_cone_refuse(f, "the cone only hashes libraries found through `lib_dirs`")?
+        }
+    }
+    if link.c_sources.len() == 0 { return () }
+    // A walked file is `native/<package or include root>/<path>`.
+    let hashed: Vec<(str, blood.Hash)> = []
+    for f in files {
+        let parts: Vec<str> = f.rel.split("/")
+        let tail = std.text.join([parts[i].clone() for i in 2u64..parts.len()], "/")
+        for word in ["__FILE__", "__BASE_FILE__", "__builtin_FILE"] {
+            if native_cone_has(f.bytes, word) { native_cone_refuse(tail, "`$word` differs between checkouts")? }
+        }
+        hashed.push((tail, blood.digest(NATIVE_CONE_DOMAIN, f.bytes.view_of())))
+    }
+    let target = blood.drive_core.host_target()
+    let cc_path = blood.drive_core.cc_program_for(target)
+    let dir = try { blood.drive_core.scratch_work_dir("cone-c")? } catch {
+        blood.drive_core.IoFailed { path, code } => fail EmitFault.Io { op: .Write, code, path }
+    }
+    defer { let _ = (try std.os.remove_all(dir)).ok() }
+    for purpose in [blood.drive_core.EmitPurpose.Test, blood.drive_core.EmitPurpose.Release] {
+        let cc = probe_cc(cc_path, purpose)?
+        let plan = try {
+            native_plan_for_target(link, dir, native_prepare_cc(link, cc_path, target)?, cc, target, purpose)?
+        } catch {
+            NativeFault.Cc { at, stderr, .. } => fail EmitFault.BodyGap { item: at, reason: stderr }
+            NativeFault.Spawn { at, path } => fail EmitFault.CcSpawn { at, path }
+            NativeFault.Io { op, code, path } => fail EmitFault.Io { op, code, path }
+        }
+        let cmds: Vec<std.sys.Command> = []
+        for k in 0u64..plan.sources.len() {
+            let s = plan.sources[k]
+            let flags = native_flags(plan.c_flags, s.flags)
+            if !local_source_cacheable(s.path, flags) {
+                native_cone_refuse(s.path, "only a `.c` or `.m` source with no flag that rewrites preprocessing or assembly can be checked")?
+            }
+            for f in flags {
+                if f.contains("__FILE__") || f.contains("__BASE_FILE__") || f.contains("__builtin_FILE") {
+                    native_cone_refuse(s.path, "the flag `$f` names a path that differs between checkouts")?
+                }
+            }
+            // The builder's `-MD` lists every file, system headers too: `-MMD` would drop a package
+            // header that shadows one a system header includes.
+            let tail: Vec<str> = ["-Wno-builtin-macro-redefined"]
+            for name in ["__DATE__", "__TIME__", "__TIMESTAMP__"] { tail.push("-D$name=$NATIVE_CONE_CLOCK") }
+            let outputs = NativeCcOutputs { dep: "$dir/$k.d", out: "$dir/$k.i" }
+            let argv = native_cc_argv(plan.cc_path, "-E", plan.target_flag, flags, plan.include_dirs, tail.view_of(), s.path, outputs)
+            cmds.push(native_cc_command(argv, native_cc_env()))
+        }
+        let outs = try { emit_run_batch_leased(cmds, native_width())? } catch {
+            std.sys.IoError { .. } => fail EmitFault.CcSpawn { at: "preprocess", path: plan.cc_path.clone() }
+        }
+        for k in 0u64..plan.sources.len() {
+            let s = plan.sources[k]
+            if blood.drive_core.exit_code(outs[k].status) != 0 {
+                native_cone_refuse(s.path, "clang cannot preprocess it: ${outs[k].stderr}")?
+            }
+            if local_preprocessed_has_unsafe_asm(mut disk, "$dir/$k.i", native_flags(plan.c_flags, s.flags)) {
+                native_cone_refuse(s.path, "it or a header has inline assembly that may read a file (`.incbin`, `.include`); only symbol names and empty barriers can be checked")?
+            }
+            let text = native_cone_read(mut disk, "$dir/$k.i")?
+            if native_cone_has(text, NATIVE_CONE_CLOCK) {
+                native_cone_refuse(s.path, "it uses `__DATE__`, `__TIME__` or `__TIMESTAMP__`, so it differs between builds")?
+            }
+            if native_cone_has(text, "\n#pragma comment") {
+                native_cone_refuse(s.path, "`#pragma comment` can link a library the cone does not hash; name it in `libs`")?
+            }
+            let dep = std.text.from_utf8_lossy(native_cone_read(mut disk, "$dir/$k.d")?.view_of())
+            let .Some(deps) = np_parse_depfile_strict_deps(dep, "") else {
+                native_cone_refuse(s.path, "clang's list of the files it opened cannot be read")?
+                continue
+            }
+            for p in deps.paths {
+                if native_cone_is_host(p, link.c_sources) { continue }
+                let digest = blood.digest(NATIVE_CONE_DOMAIN, native_cone_read(mut disk, p)?.view_of())
+                let walked = for (tail, have) in hashed {
+                    if have == digest && (p == tail || p.ends_with("/$tail")) { break true }
+                } else { false }
+                if !walked {
+                    native_cone_refuse(s.path, "it reads `$p`, which the cone's walk did not follow (a computed or unusual `#include` or `#embed`, or `__has_include`)")?
+                }
+            }
+        }
+    }
+}
+
+/// Refuse a library file that names other files to the linker: a thin archive, or a linker script
+/// (text where a binary library is expected; an Apple `.tbd` stub is text by design).
+priv fn native_cone_check_lib(path: str, bytes: Vec<u8>) fails { EmitFault } {
+    let text = !path.ends_with(".tbd") && !bytes.view_of().starts_with(std.bytes.of_str("!<arch>\n"))
+        && std.bytes.find(bytes.view_of(), 0u64, bytes.len(), [0u8]) == bytes.len()
+    if text || bytes.view_of().starts_with(std.bytes.of_str("!<thin>\n")) {
+        native_cone_refuse(path, "it is a linker script or a thin archive, which names files the cone does not hash")?
+    }
+}
+
+priv fn native_cone_has(bytes: Vec<u8>, word: str) -> bool {
+    std.bytes.find(bytes.view_of(), 0u64, bytes.len(), std.bytes.of_str(word)) < bytes.len()
+}
+
+priv fn native_cone_is_host(path: str, c_sources: Vec<str>) -> bool {
+    for src in c_sources {
+        let beside = std.path.parent(src) ?? ""
+        if beside != "" && path.starts_with("$beside/") { return false }
+    }
+    for root in NATIVE_CONE_HOST {
+        if path.starts_with(root) { return true }
+    }
+    false
+}
+
+priv fn native_cone_refuse(item: str, reason: str) fails { EmitFault } {
+    fail EmitFault.BodyGap { item: item.clone(), reason: reason.clone() }
+}
+
+priv fn native_cone_read(mut disk: blood.drive_core.Disk, path: str) -> Vec<u8> fails { EmitFault } {
+    try { blood.drive_core.disk_read(mut disk, path)? } catch {
+        std.NotFound => fail EmitFault.StoreIo { path: path.clone(), code: std.os.ENOENT }
+        blood.drive_core.IoFailed { path: at, code } => fail EmitFault.Io { op: .Read, code, path: at }
+    }
+}
