@@ -976,7 +976,7 @@ fn k2_verdict_context_with_hw(identity: blood.emit.BinaryIdentity, library: bloo
 /// `--engine vm|native`, `--trace`, `--show-output`, `--update`) get `RevokeOnly` without hashing
 /// compiler/native contexts so passing runs do zero cache I/O and failures still evict cached
 /// verdicts across `dev_image`/`engine`/span shifts (and `--timeout` when combined with them).
-fn k2_verdicts_for(inv: CliInvocation, req: TestRequest, identity: blood.emit.BinaryIdentity, library: blood.Hash, target: str, p: blood.runner.TestPolicy, direct: bool) -> K2Verdicts needs { std.os.Libc } {
+fn k2_verdicts_for(inv: CliInvocation, req: TestRequest, identity: blood.emit.BinaryIdentity, library: blood.Hash, target: str, p: blood.runner.TestPolicy, direct: bool) -> K2Verdicts needs { std.os.Libc, std.sys.Fs } {
     let db = inv.db.clone()
     if db == "" || blood.drive_core.env_is_one("BLOOD_RT_NOCACHE") ||
         blood.drive_core.env_is_one("BLOOD_QUERY_V2_COLD") ||
