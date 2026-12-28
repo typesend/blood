@@ -1,0 +1,314 @@
+/// Tests for `cone_record.blood`: what gets recorded, what is kept, what is left alone, and that
+/// `package.lock` is never touched. The compiler it runs as a child is stood in for by a script,
+/// which answers as `blood cone --json` does and notes what it was asked.
+namespace blood.drive;
+
+/// Each name asked for gets one function with a hash and one without, and linked C. Asking for
+/// `broken` fails the run.
+priv const CR_HASHER: str = """
+#!/bin/sh
+shift 5
+log=$$(dirname "$$0")
+echo "$$*" >> "$$log/asked"
+cp package.blood "$$log/manifest"
+for n in "$$@"; do
+  if [ "$$n" = broken ]; then
+    printf '%s' '{"ok":false,"message":"[load] rejected: nope at /some/where/lib.blood:1:2\\nsecond line"}'
+    exit 1
+  fi
+done
+surface= c= sep=
+for n in "$$@"; do
+  c="$$c$$sep{\\"pkg\\":\\"$$n\\",\\"digest\\":\\"c-$$n\\"}"
+  surface="$$surface$$sep{\\"pkg\\":\\"$$n\\",\\"function\\":{\\"name\\":\\"$$n.f\\",\\"def\\":\\"def1:$$n\\"}},{\\"pkg\\":\\"$$n\\",\\"function\\":{\\"name\\":\\"$$n.g\\",\\"why\\":\\"generic\\"}}"
+  sep=,
+done
+echo "{\\"schema_version\\":1,\\"ok\\":true,\\"cones\\":[],\\"skipped\\":[],\\"surface\\":[$$surface],\\"linked_c\\":[$$c]}"
+"""
+
+priv fn cr_dep(name: str, c: str, deps: Vec<str> = []) -> blood.drive_core.LockedDep {
+    blood.drive_core.LockedDep {
+        name: name.clone(),
+        url: "https://example.test/$name",
+        rev: "1".repeat(40),
+        hash: "blake3:${c.repeat(64)}",
+        deps: deps.clone(),
+    }
+}
+
+/// A workspace under a fresh directory with the script beside it.
+priv fn cr_setup() -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno } {
+    let dir = std.os.temp_dir("/tmp", "cone-record")?
+    std.sys.Fs.create_dir("$dir/ws")?
+    std.sys.Fs.write("$dir/hasher", pkg_cli_bytes(CR_HASHER))?
+    let chmod = std.sys.command("chmod")
+    chmod.args = ["755", "$dir/hasher"]
+    let _ = std.sys.Process.run(chmod)?
+    dir
+}
+
+priv fn cr_hasher(dir: str, format: str = "f1", std_id: str = "s1") -> ConeHasher {
+    ConeHasher { exe: "$dir/hasher", format: format.clone(), blood_version: "v1", std_id: std_id.clone() }
+}
+
+priv fn cr_text(path: str) -> str needs { std.os.Libc } {
+    cone_record_text(path) ?? ""
+}
+
+/// Write `lock` as the workspace's `package.lock`, as a package command would have.
+priv fn cr_lock(dir: str, lock: blood.drive_core.PackageLock) -> str needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let text = blood.drive_core.render_package_lock(lock)
+    std.sys.Fs.write("$dir/ws/package.lock", pkg_cli_bytes(text))?
+    text
+}
+
+/// What the script has been asked since the last call.
+priv fn cr_asked(dir: str) -> str needs { std.os.Libc, std.sys.Fs } {
+    let asked = cr_text("$dir/asked")
+    let _ = (try std.sys.Fs.remove("$dir/asked")).ok()
+    asked
+}
+
+priv fn cr_record(
+    dir: str,
+    lock: blood.drive_core.PackageLock,
+    prior: blood.drive_core.PackageLock,
+    retry: bool = false,
+    format: str = "f1",
+    std_id: str = "s1",
+) -> Vec<str> needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let site = ConeSite { ws_root: "$dir/ws", lock_text: cr_lock(dir, lock)? }
+    let made: Vec<ConeHashed> = []
+    cone_record_write(site, lock, prior, cr_hasher(dir, format, std_id), retry, mut made)
+}
+
+priv fn cr_sidecar(dir: str) -> blood.drive_core.ConeLock needs { std.os.Libc, std.test.Asserts } {
+    match blood.drive_core.read_cone_lock("$dir/ws/package-cones.lock") {
+        .Read { lock } => lock.clone()
+        _ => { assert false; blood.drive_core.ConeLock { format: "", blood_version: "", std: "" } }
+    }
+}
+
+test "recording lists every exported function, pins a failure on its package and leaves package.lock alone" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = cr_setup()?
+        defer { std.os.remove_all(dir) ?? () }
+        let lock = blood.drive_core.PackageLock { deps: [cr_dep("a", "1", ["b"]), cr_dep("b", "2"), cr_dep("broken", "3")] }
+        let notes = cr_record(dir, lock, blood.drive_core.PackageLock {})?
+        assert notes == ["note: package-cones.lock has no function hashes for broken ([load] rejected: nope at lib.blood:1:2)"]
+        assert cr_text("$dir/ws/package.lock") == blood.drive_core.render_package_lock(lock)
+        // One run a package, so a failure stays with its own.
+        assert cr_asked(dir) == "a\nb\nbroken\n"
+        let cones = cr_sidecar(dir)
+        assert cones.format == "f1" && cones.blood_version == "v1" && cones.std == "s1"
+        let a = cones.packages[0u64]
+        assert a.name == "a" && a.hash == lock.deps[0u64].hash && a.not_hashed == ""
+        assert a.deps_hash == blood.drive_core.cone_lock_deps_hash(lock, "a") && a.deps_hash != ""
+        assert a.linked_c == "c-a" && a.linked_c_why == ""
+        assert a.functions == [
+            blood.drive_core.ConeLockFn { name: "a.f", def: "def1:a" },
+            blood.drive_core.ConeLockFn { name: "a.g", why: "generic" },
+        ]
+        assert cones.packages[2u64].not_hashed != "" && cones.packages[2u64].functions.len() == 0u64
+    }
+}
+
+test "current entries are kept, and only outdated ones are hashed again" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = cr_setup()?
+        defer { std.os.remove_all(dir) ?? () }
+        let lock = blood.drive_core.PackageLock { deps: [cr_dep("a", "1", ["b"]), cr_dep("b", "2"), cr_dep("broken", "3"), cr_dep("c", "4")] }
+        let _ = cr_record(dir, lock, blood.drive_core.PackageLock {})?
+        let _ = cr_asked(dir)
+        let first = cr_text("$dir/ws/package-cones.lock")
+
+        // `add` and `remove` leave a failed entry alone; `lock` and `update` try it again.
+        assert cr_record(dir, lock, lock)?.len() == 1u64
+        assert cr_asked(dir) == ""
+        assert cr_record(dir, lock, lock, true)?.len() == 1u64
+        assert cr_asked(dir) == "broken\n"
+        assert cr_text("$dir/ws/package-cones.lock") == first
+
+        // `b` moves: it and `a`, which reaches it, are hashed again.
+        let moved = blood.drive_core.PackageLock { deps: [cr_dep("a", "1", ["b"]), cr_dep("b", "9"), cr_dep("c", "4")] }
+        assert cr_record(dir, moved, lock)? == []
+        assert cr_asked(dir) == "a\nb\n"
+
+        // Upstream moved `c` without knowing of the sidecar: it is out of date before the command.
+        let rewritten = blood.drive_core.PackageLock { deps: [cr_dep("a", "1", ["b"]), cr_dep("b", "9"), cr_dep("c", "5")] }
+        assert cr_record(dir, rewritten, rewritten)? == ["note: package-cones.lock was out of date for c; writing it again"]
+        assert cr_asked(dir) == "c\n"
+
+        // Hashes of another format, or against another std, can't be compared, so every package
+        // is hashed again.
+        let other = "note: package-cones.lock was made with another hash format, Blood version or standard library; writing it again"
+        assert cr_record(dir, rewritten, rewritten, false, "f2")? == [other.clone()]
+        assert cr_asked(dir) == "a\nb\nc\n"
+        assert cr_sidecar(dir).format == "f2"
+        assert cr_record(dir, rewritten, rewritten, false, "f2", "s2")? == [other]
+        assert cr_asked(dir) == "a\nb\nc\n"
+    }
+}
+
+test "a newer sidecar is left alone, a damaged one is rewritten and no dependencies means none" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = cr_setup()?
+        defer { std.os.remove_all(dir) ?? () }
+        let side = "$dir/ws/package-cones.lock"
+        let lock = blood.drive_core.PackageLock { deps: [cr_dep("a", "1")] }
+        let newer = "ConeLock { schema_version: 2 }\n"
+        std.sys.Fs.write(side, pkg_cli_bytes(newer))?
+        assert cr_record(dir, lock, lock)? == ["note: package-cones.lock has schema 2, newer than this compiler writes; left as it is"]
+        assert cr_text(side) == newer && cr_asked(dir) == ""
+        assert cr_record(dir, blood.drive_core.PackageLock {}, lock)?.len() == 1u64
+        assert cr_text(side) == newer
+
+        std.sys.Fs.write(side, pkg_cli_bytes("<<<<<<< ours\n"))?
+        assert std.text.join(cr_record(dir, lock, lock)?, "|") == "note: package-cones.lock couldn't be read; writing it again"
+        assert cr_sidecar(dir).packages.len() == 1u64
+
+        assert cr_record(dir, blood.drive_core.PackageLock {}, lock)? == []
+        assert blood.drive_core.read_cone_lock(side) is .Missing
+        assert cr_record(dir, blood.drive_core.PackageLock {}, blood.drive_core.PackageLock {})? == []
+        assert blood.drive_core.read_cone_lock(side) is .Missing
+    }
+}
+
+test "a sidecar that can't be written, or a lock that moved, costs a note and nothing else" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = cr_setup()?
+        defer { std.os.remove_all(dir) ?? () }
+        let lock = blood.drive_core.PackageLock { deps: [cr_dep("a", "1")] }
+        let text = cr_lock(dir, lock)?
+        // The lock on disk is no longer the one that was hashed.
+        let other = cr_lock(dir, blood.drive_core.PackageLock { deps: [cr_dep("a", "2")] })?
+        let made: Vec<ConeHashed> = []
+        let notes = cone_record_write(ConeSite { ws_root: "$dir/ws", lock_text: text }, lock, lock, cr_hasher(dir), false, mut made)
+        assert notes[notes.len() - 1u64] == "note: package-cones.lock was not written: package.lock changed while its packages were hashed"
+        assert blood.drive_core.read_cone_lock("$dir/ws/package-cones.lock") is .Missing
+        assert cr_text("$dir/ws/package.lock") == other
+
+        std.sys.Fs.create_dir("$dir/ws/package-cones.lock")?
+        let blocked = cr_record(dir, lock, lock)?
+        assert blocked[blocked.len() - 1u64].starts_with("note: package-cones.lock was not written: writing it failed")
+    }
+}
+
+test "a compiler that can't be run leaves every package unhashed" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir("/tmp", "cone-record-run")?
+        defer { std.os.remove_all(dir) ?? () }
+        std.sys.Fs.create_dir("$dir/ws")?
+        let lock = blood.drive_core.PackageLock { deps: [cr_dep("a", "1")] }
+        let notes = cr_record(dir, lock, lock)?
+        assert notes[notes.len() - 1u64] == "note: package-cones.lock has no function hashes for a (cannot run the compiler)"
+        assert cr_sidecar(dir).packages[0u64].not_hashed == "cannot run the compiler"
+    }
+}
+
+test "without writing, a missing or outdated sidecar is only reported" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "cone-record-report")?
+        defer { std.os.remove_all(dir) ?? () }
+        let lock = blood.drive_core.PackageLock { deps: [cr_dep("a", "1")] }
+        assert cone_record_report(dir, blood.drive_core.PackageLock {}) == []
+        assert cone_record_report(dir, lock) == ["note: package-cones.lock is missing; this command doesn't write it"]
+        assert blood.drive_core.read_cone_lock("$dir/package-cones.lock") is .Missing
+        let stale = blood.drive_core.ConeLock { format: "f", blood_version: "v", std: "s" }
+        std.sys.Fs.write("$dir/package-cones.lock", pkg_cli_bytes(blood.drive_core.render_cone_lock(stale)))?
+        assert cone_record_report(dir, lock) == ["note: package-cones.lock is out of date for a; this command doesn't write it"]
+        assert cr_text("$dir/package-cones.lock") == blood.drive_core.render_cone_lock(stale)
+    }
+}
+
+test "a definition others can name is listed with its hash or why it has none, and none drops out" {
+    let surface = Map.new<str, str>()
+    for name in ["p.f", "p.Show_for_T", "p.g", "p.T", "p.lost"] { surface.insert(name.clone(), "p") }
+    let details = Map.new<str, blood.cone.Detail>()
+    details.insert("p.f", blood.cone.Detail { own: blood.zero_hash(), calls: [blood.cone.Callee { key: "p.h", name: "p.h", code: blood.zero_hash() }], loose: [] })
+    let listed = cone_surface(
+        surface,
+        // An impl with a hash is one entry like any other.
+        [ConeRow { name: "p.f", kind: "fn", def: "def1:f" }, ConeRow { name: "p.Show_for_T", kind: "impl", def: "def1:i" }, ConeRow { name: "p.hidden", kind: "fn", def: "def1:h" }],
+        [ConeSkip { name: "p.g", reason: "no definition hash: x" }, ConeSkip { name: "p.T", reason: CONE_NOT_CODE }],
+        details,
+    )
+    let got: Vec<str> = ["${s.function.name} ${s.function.def}${s.function.why}" for s in listed]
+    got.sort()
+    assert got == ["p.Show_for_T def1:i", "p.f def1:f", "p.g no definition hash: x", "p.lost no hash was read for it"]
+    // What one carries reads back, and a damaged one is left out rather than half read.
+    for s in listed {
+        if s.function.name != "p.f" { continue }
+        let back = cone_surface_detail(s)
+        assert (if back is .Some(d) { d.calls.len() } else { 0u64 }) == 1u64
+        assert cone_surface_detail(ConeSurface { calls: [ConeSurfaceCall { name: "p.h", def: "00" }], ..s.clone() }) is .None
+    }
+}
+
+test "only lock, add, remove and update write, and none of them when told not to" {
+    let writes: Vec<PkgRequest> = [.Lock, .Add { req: PkgAddRequest { spec: "a" } }, .Remove { req: PkgRemoveRequest { name: "a" } }, .Update { req: PkgUpdateRequest {} }]
+    for req in writes {
+        assert !(cone_record_mode(req.clone(), false) is .Report | .Leave)
+        assert cone_record_mode(req.clone(), true) is .Report
+    }
+    assert cone_record_mode(.Lock, false) is .Retry
+    assert cone_record_mode(.Update { req: PkgUpdateRequest {} }, false) is .Retry
+    assert cone_record_mode(.Add { req: PkgAddRequest { spec: "a" } }, false) is .Record
+    assert cone_record_mode(.Remove { req: PkgRemoveRequest { name: "a" } }, false) is .Record
+    assert cone_record_mode(.Fetch, false) is .Report
+    assert cone_record_mode(.Why { name: "a" }, false) is .Leave
+    assert cone_record_mode(.Info { name: "a" }, false) is .Leave
+    assert cone_record_mode(.Add { req: PkgAddRequest { spec: "a", dry_run: true } }, false) is .Leave
+    assert cone_record_mode(.Remove { req: PkgRemoveRequest { name: "a", dry_run: true } }, false) is .Leave
+    assert cone_record_mode(.Update { req: PkgUpdateRequest { dry_run: true } }, false) is .Leave
+}
+
+test "the scratch package asks for each locked package the way it was locked" {
+    let official = blood.drive_core.LockedDep {
+        name: "json", url: PKG_OFFICIAL_REPO_URL, ref: "refs/tags/v${blood.BLOOD_VERSION}", path: "pkg/json", hash: "h",
+    }
+    assert cone_record_dep(official).source is blood.drive_core.DepSource.Blood
+    for (d, want) in [
+        (blood.drive_core.LockedDep { name: "t", url: "u", ref: "refs/tags/v1", rev: "r", hash: "h" }, ("v1", "", "")),
+        (blood.drive_core.LockedDep { name: "b", url: "u", ref: "refs/heads/dev", rev: "r", hash: "h" }, ("", "dev", "")),
+        (blood.drive_core.LockedDep { name: "r", url: "u", rev: "abc", hash: "h" }, ("", "", "abc")),
+        (blood.drive_core.LockedDep { name: "c", url: "u", commit: "def", hash: "h" }, ("", "", "def")),
+    ] {
+        let edge = cone_record_dep(d)
+        match edge.source {
+            .Git { tag, branch, rev, .. } => assert (tag, branch, rev) == want
+            _ => assert false
+        }
+    }
+    let lock = blood.drive_core.PackageLock { deps: [cr_dep("a", "1", ["b"]), cr_dep("b", "2", ["a"]), cr_dep("c", "3")] }
+    let names: Vec<str> = [d.name.clone() for d in cone_record_closure(lock, "a")]
+    assert names == ["a", "b"]
+}
+
+test "a reason is one line with no directory of this machine in it" {
+    assert cone_record_reason("") == ""
+    assert cone_record_reason("first\nsecond") == "first"
+    assert cone_record_reason("no (/a/b/c.h) at .blood/pkgs/ab12/src/lib.blood:3:1") == "no (c.h) at lib.blood:3:1"
+    assert cone_record_reason("path=/tmp/x/y.c: gone") == "path=y.c: gone"
+    assert cone_record_reason("either/or stays") == "either/or stays"
+    assert cone_record_reason("é".repeat(300)).len() <= CONE_REASON_MAX + 3u64
+}
+
+test "a package's own lock files are part of its tree hash" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "cone-record-tree")?
+        defer { std.os.remove_all(dir) ?? () }
+        std.sys.Fs.write("$dir/lib.blood", pkg_cli_bytes("namespace p;\n"))?
+        let seen: Vec<str> = [pkg_tree_at(dir)?.hex()]
+        for leaf in ["package.lock", "package-cones.lock"] {
+            std.sys.Fs.write("$dir/$leaf", pkg_cli_bytes("anything\n"))?
+            let now = pkg_tree_at(dir)?.hex()
+            assert !seen.contains(now)
+            seen.push(now)
+        }
+    }
+}

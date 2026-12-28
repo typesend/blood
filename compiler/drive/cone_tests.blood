@@ -129,3 +129,31 @@ test "a cone does not depend on what else the store holds or has held" {
         for line in fresh.text.split("\n") { assert crowded.contains(line) }
     }
 }
+
+test "with --defs the report lists what other packages can name, and what each calls" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-surface")?
+        defer { std.os.remove_all(dir) ?? () }
+        b2b_put("$dir/app", "package.blood", "Package { name: \"app\" }\n")
+        b2b_put("$dir/app", "lib.blood", "namespace app\npriv fn hidden() -> u64 { 1 }\npub fn seen() -> u64 { hidden() }\npub struct P { x: u64 }\npub trait Sized { fn size(p: Self) -> u64 { 1 } }\nimpl Sized for P {}\n")
+        b2b_put("$dir/app", "lib_tests.blood", "namespace app\npub fn from_a_test_file() -> u64 { 1 }\ntest \"reads\" { let _ = seen() }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 1, c: 1, d: 77 }, "")?
+        let req = ConeRequest { targets: ["app"], defs: true }
+        let inv = b2b_inv("$dir/db", .Cone { req: req.clone() })
+        inv.format = blood.diag.RenderFormat.Json
+        let out = exec_cone(inv, "$dir/app", mut QueryStd {}, id, req, mut blood.drive_core.RunProfile.with_sink(.Off))?
+        assert (if out.code == 0 { "" } else { out.text.clone() }) == ""
+        let report = std.json.decode<ConeReport>(out.text.trim())?
+        let names: Vec<str> = [s.function.name.clone() for s in report.surface]
+        assert names.contains("app.seen") && names.contains("app.Sized_for_P")
+        assert !names.contains("app.hidden") && !names.contains("app.from_a_test_file") && !names.contains("app.P")
+        for s in report.surface {
+            assert s.pkg == "app"
+            assert s.function.def.starts_with("def1:") && s.function.why == "" && s.own != ""
+            if s.function.name == "app.seen" {
+                assert [c.name.clone() for c in s.calls].contains("app.hidden")
+            }
+        }
+        assert report.linked_c.len() == 0u64
+    }
+}

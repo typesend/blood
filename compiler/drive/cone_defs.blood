@@ -180,7 +180,8 @@ priv fn cone_def_walk(
 }
 
 /// Give each of `defs` its `def1:` in `report`: on the row it already has, else on a new row. One
-/// that cannot be hashed is listed as skipped with the reason.
+/// that cannot be hashed is listed as skipped with the reason. `details` gets, by name, what tells
+/// a definition's own edit from an edit to what it names.
 priv fn cone_def_rows(
     defs: Vec<ConeDef>,
     mut owner: blood.store_v2.Session,
@@ -191,6 +192,7 @@ priv fn cone_def_rows(
     records: u64,
     request: blood.query.QueryRequest,
     mut report: ConeReport,
+    mut details: Map<str, blood.cone.Detail>,
     fmt: blood.diag.RenderFormat,
 ) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     if defs.len() == 0 { return .Ok(()) }
@@ -214,6 +216,7 @@ priv fn cone_def_rows(
             }
             .Ok(hash) => {
                 let text = blood.cone.def_text(hash)
+                details.insert(label.clone(), cone_def_detail(w, n, hashes))
                 if row_of.get_cloned(label) is .Some(i) { report.cones[i].def = text }
                 else { report.cones.push(ConeRow { name: label, kind: d.kind.clone(), def: text }) }
             }

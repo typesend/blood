@@ -25,7 +25,15 @@ priv struct ConeRow { name: str, kind: str, cone: str = "", code: str = "", def:
 priv struct ConeSkip { name: str, reason: str }
 
 @derive(std.Json)
-priv struct ConeReport { schema_version: u64 = 1, ok: bool = true, cones: Vec<ConeRow>, skipped: Vec<ConeSkip> }
+priv struct ConeReport {
+    schema_version: u64 = 1
+    ok: bool = true
+    cones: Vec<ConeRow>
+    skipped: Vec<ConeSkip>
+    /// With `--defs --json`, what the package lock sidecar records (packages/cone_record.blood).
+    surface: Vec<ConeSurface> = []
+    linked_c: Vec<ConeSurfaceC> = []
+}
 
 /// A selected definition before its access answer says whether it closes.
 priv struct ConeCandidate { priv name: blood_core.DefName, priv id: blood_core.DefId, priv is_test: bool, priv needs_check: bool }
@@ -210,7 +218,13 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
     else if side.keep { for c in candidates { let _ = side.closable.insert(cone_label(c.name)) } }
     let defining = request.clone()
     if side.defs {
-        if cone_def_rows(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut report, fmt) is .Err(refused) { return refused }
+        let details = Map.new<str, blood.cone.Detail>()
+        if cone_def_rows(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut report, mut details, fmt) is .Err(refused) { return refused }
+        if fmt is .Json {
+            let surface = cone_public(names.view_of(), decls.view_of())
+            report.surface = cone_surface(surface, report.cones, report.skipped, details)
+            if cone_surface_c(root, surface, decls.view_of(), ids, mut owner, mut disk, lib, sites, staged, edits_len, defining, mut report.linked_c, fmt) is .Err(refused) { return refused }
+        }
         return cone_render(report, fmt)
     }
     // Check every candidate first, so a broken program reports its errors instead of a cone.
@@ -312,6 +326,7 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
     // Before the definition hashes: a target that has no cone at all is still refused.
     if !side.keep && report.cones.len() == 0 && gap is .Some(refused) { return refused }
     // A comparison takes the definition hashes as values, not as rows.
+    let unlisted = Map.new<str, blood.cone.Detail>()
     if compiling {
         for skip in report.skipped { side.functions.push(blood.cone.Function { name: skip.name.clone(), note: skip.reason.clone() }) }
     } else if side.keep {
@@ -319,7 +334,7 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
         cone_uncoded(mut owner, names, ids, report.skipped, mut side)
         if cone_def_besides(root, decls.view_of(), ids, mut owner, mut disk, lib, sites, staged, edits_len, defining, mut side, fmt) is .Err(refused) { return refused }
         side.std = cone_std_digest(mut disk, root, program)
-    } else if cone_def_rows(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut report, fmt) is .Err(refused) { return refused }
+    } else if cone_def_rows(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut report, mut unlisted, fmt) is .Err(refused) { return refused }
     side.done = true
     if side.claim is .Some(claim) { return cone_claim_verdict(claim, report.cones.view_of(), report.skipped.view_of(), side.binary, identity.image.hex(), fmt) }
     cone_render(report, fmt)

@@ -1,0 +1,542 @@
+/// Recording `package-cones.lock` (`compiler/drive_core/workspace/cone_lock.blood`) around a package
+/// command. The command does its work first and writes `package.lock` as it always did; nothing
+/// here changes what it prints or its exit code, and every complaint is one line on stderr.
+///
+/// Hashes come from `blood cone --defs`, run as a child in a scratch directory that declares one
+/// locked package and what it depends on. The workspace's own code is never loaded, a package that
+/// doesn't check can't take the others with it, and a child that fails or hangs costs a note, not
+/// the command.
+namespace blood.drive;
+
+priv const CONE_RECORD_TIMEOUT_NS: u64 = 600000000000u64
+/// The longest reason kept in the file.
+priv const CONE_REASON_MAX: u64 = 200
+
+/// What a package command may do with the sidecar. `Retry` also hashes again the packages an
+/// earlier run couldn't, which `Record` leaves as they are so `add` and `remove` don't pay for them.
+@derive(Copy)
+priv enum ConeRecordMode { Retry, Record, Report, Leave }
+
+/// A definition another one names, and its hash.
+@derive(std.Json)
+priv struct ConeSurfaceCall { name: str, def: str }
+
+/// A definition other packages can name, the package it is in and what the sidecar records of it.
+/// `own`, `calls` and `loose` tell its own edit from an edit to what it names; the file holds none
+/// of them, so they are read again from the sources when a report needs them.
+@derive(std.Json)
+priv struct ConeSurface {
+    pkg: str
+    function: blood.drive_core.ConeLockFn
+    own: str = ""
+    calls: Vec<ConeSurfaceCall> = []
+    loose: Vec<ConeSurfaceCall> = []
+}
+
+/// The digest of the C one package links, or why it has none.
+@derive(std.Json)
+priv struct ConeSurfaceC { pkg: str, digest: str = "", why: str = "" }
+
+/// One package as it was just hashed: its sidecar entry, and the detail of its functions by name.
+priv struct ConeHashed { entry: blood.drive_core.ConeLockPackage, details: Map<str, blood.cone.Detail> = Map.new() }
+
+/// The compiler to hash with, and what the sidecar's header says of the hashes it makes.
+priv struct ConeHasher { exe: str, format: str, blood_version: str, std_id: str }
+
+/// The lock being recorded: the directory both files are in, and `package.lock`'s text as hashed.
+priv struct ConeSite { ws_root: str, lock_text: str }
+
+/// What a failed `blood cone --json` says about why.
+@derive(std.Json)
+priv struct ConeChildFailure { message: str = "", diagnostics: Vec<str> = [] }
+
+priv fn cone_record_mode(req: PkgRequest, no_write: bool) -> ConeRecordMode {
+    let (writes, retry) = match req {
+        .Why { .. } | .Info { .. } | .Search { .. } => return .Leave
+        .Fetch => (false, false)
+        .Lock => (true, true)
+        .Add { req: add } => { if add.dry_run { return .Leave }; (true, false) }
+        .Remove { req: removal } => { if removal.dry_run { return .Leave }; (true, false) }
+        .Update { req: update } => { if update.dry_run { return .Leave }; (true, true) }
+    }
+    if !writes || no_write { .Report }
+    else if retry { .Retry }
+    else { .Record }
+}
+
+/// `blood pkg ...`, then the sidecar. `frozen`, `offline` and a read-only store don't write it.
+priv fn exec_pkg_cone_lock(req: PkgRequest, offline: bool, frozen: bool, read_only: bool, db: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+    let mode = cone_record_mode(req.clone(), offline || frozen || read_only)
+    // `lock` and `fetch` work on the directory they run in; the others on the workspace above it.
+    let ws_root: str = if req is (PkgRequest.Lock | PkgRequest.Fetch) { "." } else { pkg_cli_locate_ws(".").0.clone() }
+    let lock_path = pkg_cli_join(ws_root, "package.lock")
+    let before = cone_record_locked(lock_path)
+    let out = exec_pkg_with_opts(req, frozen, offline, fmt)
+    if out.code != 0u8 || mode is .Leave { return out }
+    let .Some((lock_text, lock)) = cone_record_locked(lock_path) else { return out }
+    let prior = match before { .Some((_, held)) => held, .None => blood.drive_core.PackageLock {} }
+    let made: Vec<ConeHashed> = []
+    let notes: Vec<str> = if mode is .Report {
+        cone_record_report(ws_root, lock)
+    } else {
+        match cone_record_hasher(ws_root, db) {
+            .Some(found) => cone_record_write(ConeSite { ws_root: ws_root.clone(), lock_text }, lock, prior, found, mode is .Retry, mut made)
+            .None => ["note: ${blood.drive_core.CONE_LOCK_FILE} was not written: this compiler or its standard library can't be identified"]
+        }
+    }
+    cone_record_say(notes)
+    out
+}
+
+priv fn cone_record_say(notes: Vec<str>) needs { std.os.Libc } {
+    for note in notes { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(note) } }
+}
+
+/// `package.lock` and its text, empty when there is none; `.None` when it can't be read, which the
+/// command itself reports.
+priv fn cone_record_locked(lock_path: str) -> Option<(str, blood.drive_core.PackageLock)> needs { std.os.Libc } {
+    try {
+        let (_, text, lock) = pkg_cli_read_opt_lock(lock_path)?
+        .Some((text, lock))
+    } catch {
+        PkgFault { .. } => .None
+    }
+}
+
+/// What to say about the sidecar when it may not be written.
+priv fn cone_record_report(ws_root: str, lock: blood.drive_core.PackageLock) -> Vec<str> needs { std.os.Libc } {
+    if lock.deps.len() == 0u64 { return [] }
+    let problem = match blood.drive_core.read_cone_lock(pkg_cli_join(ws_root, blood.drive_core.CONE_LOCK_FILE)) {
+        .Missing => "is missing"
+        .Unreadable => "can't be read"
+        .Newer { version } => "has schema $version, newer than this compiler reads"
+        .Read { lock: cones } => {
+            let stale = blood.drive_core.cone_lock_stale(cones, lock)
+            if stale.len() == 0u64 { return [] }
+            "is out of date for ${std.text.join(stale, ", ")}"
+        }
+    }
+    ["note: ${blood.drive_core.CONE_LOCK_FILE} ${problem}; this command doesn't write it"]
+}
+
+/// Bring the sidecar up to `lock`, keeping every entry that still describes its package. `prior`
+/// is the lock as it was before the command, to tell an entry this command outdated from one that
+/// was already wrong. `made` is left holding the packages this hashed, written or not.
+priv fn cone_record_write(
+    site: ConeSite,
+    lock: blood.drive_core.PackageLock,
+    prior: blood.drive_core.PackageLock,
+    hasher: ConeHasher,
+    retry: bool,
+    mut made: Vec<ConeHashed>,
+) -> Vec<str> needs { std.os.Libc } {
+    let file = blood.drive_core.CONE_LOCK_FILE
+    let path = pkg_cli_join(site.ws_root, file)
+    let notes: Vec<str> = []
+    let found = blood.drive_core.read_cone_lock(path)
+    let old: Option<blood.drive_core.ConeLock> = .None
+    let problem: str = match found {
+        .Newer { version } => return ["note: $file has schema $version, newer than this compiler writes; left as it is"]
+        .Missing => if prior.deps.len() != 0u64 { "was missing" } else { "" }
+        .Unreadable => "couldn't be read"
+        .Read { lock: cones } => {
+            old = .Some(cones.clone())
+            if !cone_record_comparable(cones, hasher) {
+                "was made with another hash format, Blood version or standard library"
+            } else {
+                let stale = blood.drive_core.cone_lock_stale(cones, prior)
+                if stale.len() != 0u64 { "was out of date for ${std.text.join(stale, ", ")}" } else { "" }
+            }
+        }
+    }
+    if lock.deps.len() == 0u64 {
+        cone_record_commit(site, .None, mut notes)
+        return notes
+    }
+    if problem != "" { notes.push("note: $file $problem; writing it again") }
+
+    let packages: Vec<blood.drive_core.ConeLockPackage> = []
+    let todo: Vec<str> = []
+    for d in lock.deps {
+        let held: Option<blood.drive_core.ConeLockPackage> = match old {
+            .Some(cones) => if cone_record_comparable(cones, hasher) {
+                blood.drive_core.cone_lock_entry(cones, lock, d)
+            } else { .None }
+            .None => .None
+        }
+        match held {
+            .Some(entry) => if entry.not_hashed == "" || !retry { packages.push(entry.clone()) } else { todo.push(d.name.clone()) }
+            .None => todo.push(d.name.clone())
+        }
+    }
+    for hashed in cone_record_hash(site.ws_root, lock, todo, hasher, "") {
+        packages.push(hashed.entry.clone())
+        made.push(hashed.clone())
+    }
+    let failed: Vec<str> = ["${p.name} (${p.not_hashed})" for p in packages if p.not_hashed != ""]
+    if failed.len() != 0u64 { notes.push("note: $file has no function hashes for ${std.text.join(failed, ", ")}") }
+
+    let cones = blood.drive_core.ConeLock { format: hasher.format.clone(), blood_version: hasher.blood_version.clone(), std: hasher.std_id.clone(), packages }
+    cone_record_commit(site, .Some(blood.drive_core.render_cone_lock(cones)), mut notes)
+    notes
+}
+
+/// Write `text` to the sidecar, or remove it for `.None`, under the commit lock and only while
+/// `package.lock` is still the one that was hashed.
+priv fn cone_record_commit(site: ConeSite, text: Option<str>, mut notes: Vec<str>) needs { std.os.Libc } {
+    let why: str = try {
+        pkg_with_commit_lock(site.ws_root, || cone_record_replace(site, text))?
+    } catch {
+        PkgFault { why } => why.clone()
+    }
+    if why != "" { notes.push("note: ${blood.drive_core.CONE_LOCK_FILE} was not written: $why") }
+}
+
+/// The text at `path`: `""` when there is no file, `.None` when it can't be read.
+priv fn cone_record_text(path: str) -> Option<str> needs { std.os.Libc } {
+    let disk = blood.drive_core.system_disk()
+    let bytes = try { blood.drive_core.disk_read(mut disk, path)? } catch {
+        std.NotFound {} => return .Some("")
+        blood.drive_core.IoFailed { .. } => return .None
+    }
+    (try bytes.to_str()).ok()
+}
+
+/// The write itself; `""` when the sidecar now says `text`.
+priv fn cone_record_replace(site: ConeSite, text: Option<str>) -> str needs { std.os.Libc } {
+    let now: str = cone_record_text(pkg_cli_join(site.ws_root, "package.lock")) ?? return "package.lock can't be read"
+    if now != site.lock_text { return "package.lock changed while its packages were hashed" }
+    let disk = blood.drive_core.system_disk()
+    let path = pkg_cli_join(site.ws_root, blood.drive_core.CONE_LOCK_FILE)
+    let want = match text {
+        .Some(value) => value.clone()
+        .None => {
+            blood.drive_core.disk_remove(mut disk, path)
+            return ""
+        }
+    }
+    if cone_record_text(path) == .Some(want.clone()) { return "" }
+    try {
+        blood.drive_core.disk_replace_with_mode(mut disk, path, pkg_cli_bytes(want), std.os.Durability.Synced, PKG_FILE_CREATE_MODE)?
+        ""
+    } catch {
+        blood.drive_core.IoFailed { code, .. } => "writing it failed (errno $code)"
+    }
+}
+
+/// `name` and everything it depends on, as `lock` pins them.
+priv fn cone_record_closure(lock: blood.drive_core.PackageLock, name: str) -> Vec<blood.drive_core.LockedDep> {
+    let by_name = Map.new<str, u64>()
+    for i in 0..lock.deps.len() { by_name.insert_str_view(lock.deps[i].name, i) }
+    let seen = Set.new<str>()
+    let todo: Vec<str> = [name.clone()]
+    let _ = seen.insert_str_view(name)
+    let out: Vec<blood.drive_core.LockedDep> = []
+    let at: u64 = 0
+    while at < todo.len() {
+        let from = todo[at].clone()
+        at += 1
+        let .Some(i) = by_name.get_cloned(from) else { continue }
+        out.push(lock.deps[i].clone())
+        for child in lock.deps[i].deps {
+            if seen.insert_str_view(child) { todo.push(child.clone()) }
+        }
+    }
+    out
+}
+
+/// The edge that asks for exactly what `d` locked, so the scratch package passes the same gate the
+/// real one did.
+priv fn cone_record_dep(d: blood.drive_core.LockedDep) -> blood.drive_core.DepSpec {
+    let official = d.path != "" && blood.drive.pkg_is_official_url(d.url) && d.ref == "refs/tags/v${blood.BLOOD_VERSION}"
+    let tag: str = if d.ref.starts_with("refs/tags/") { d.ref[10u64..d.ref.len()].clone() } else { "" }
+    let branch: str = if d.ref.starts_with("refs/heads/") { d.ref[11u64..d.ref.len()].clone() } else { "" }
+    let rev: str = if tag != "" || branch != "" { "" } else if d.rev != "" { d.rev.clone() } else { d.commit.clone() }
+    let source = if official {
+        blood.drive_core.DepSource.Blood
+    } else {
+        blood.drive_core.DepSource.Git { url: d.url.clone(), rev, tag, branch, version: "", hash: "", path: d.path.clone() }
+    }
+    blood.drive_core.DepSpec { name: d.name.clone(), source, caps: d.caps.clone(), allow_ffi: d.allow_ffi, allow_callbacks: d.allow_callbacks.clone() }
+}
+
+/// Copy the regular files and directories under `from` into `to`. Nothing is synced: the copy is
+/// thrown away, and syncing a whole `std` costs ten times what hashing it does.
+priv fn cone_record_copy(mut disk: blood.drive_core.Disk, from: str, to: str) needs { std.os.Libc, std.sys.Fs } fails { std.NotFound, std.sys.IoError, blood.drive_core.IoFailed } {
+    std.sys.Fs.create_dir(to)?
+    for entry in std.sys.Fs.list(from)? {
+        if entry.hidden { continue }
+        let src = "$from/${entry.name}"
+        let dst = "$to/${entry.name}"
+        if entry.kind is std.sys.FileKind.Dir { cone_record_copy(mut disk, src, dst)? }
+        else if entry.kind is std.sys.FileKind.File { blood.drive_core.disk_replace_fast(mut disk, dst, blood.drive_core.disk_read(mut disk, src)?)? }
+    }
+}
+
+/// Lay out the scratch workspace for `deps`; `""` when it is ready. A checkout with its own `std`
+/// is compiled against that `std`, so the scratch needs a copy of it.
+priv fn cone_record_scratch(ws_root: str, scratch: str, deps: Vec<blood.drive_core.LockedDep>) -> str needs { std.os.Libc } {
+    let disk = blood.drive_core.system_disk()
+    let edges: Vec<str> = [blood.drive_core.manifest_render_dep(cone_record_dep(d)) for d in deps]
+    let manifest = "Package {\n    name: \"conelock_scratch\"\n    deps: [\n        ${std.text.join(edges, "\n        ")}\n    ]\n}\n"
+    let lock = blood.drive_core.PackageLock { deps: [blood.drive_core.LockedDep { test_only: false, ..d.clone() } for d in deps] }
+    try {
+        blood.drive_core.disk_replace(mut disk, "$scratch/package.blood", pkg_cli_bytes(manifest))?
+        blood.drive_core.disk_replace(mut disk, "$scratch/package.lock", pkg_cli_bytes(blood.drive_core.render_package_lock(lock)))?
+        blood.drive_core.disk_replace(mut disk, "$scratch/conelock_scratch.blood", pkg_cli_bytes("namespace conelock_scratch;\n"))?
+        if has_std_manifest_at(mut disk, ws_root) {
+            provide { std.sys.SystemFs } { cone_record_copy(mut disk, pkg_cli_join(ws_root, "std"), "$scratch/std")? }
+            blood.drive_core.disk_replace(mut disk, "$scratch/workspace.blood", pkg_cli_bytes("Workspace { members: [\".\", \"std\"] }\n"))?
+        }
+        ""
+    } catch {
+        std.NotFound {} => "cannot copy std: a file disappeared"
+        std.sys.IoError { kind, .. } => "cannot lay out a scratch package: $kind"
+        blood.drive_core.IoFailed { code, .. } => "cannot lay out a scratch package: errno $code"
+    }
+}
+
+/// Whether `b` ends a path named in a message.
+priv fn cone_record_delimits(b: u8) -> bool {
+    b == ' ' || b == '(' || b == ')' || b == '"' || b == '\'' || b == '`' || b == ':' || b == ',' || b == '='
+}
+
+/// `text` as one line that is the same on every machine: the first line, without the scratch
+/// directory, the package cache or any other absolute path.
+fn cone_record_reason(text: str) -> str {
+    let line: str = text.trim()
+    for i in 0..line.len() {
+        if line.byte(i) == '\n' { line = line[0u64..i].clone(); break }
+    }
+    let out = ""
+    let at: u64 = 0
+    while at < line.len() {
+        let opens = at == 0u64 || cone_record_delimits(line.byte(at - 1u64))
+        if opens && (line.byte(at) == '/' || line[at..line.len()].starts_with(".blood/pkgs/")) {
+            let end = at
+            while end < line.len() && !cone_record_delimits(line.byte(end)) { end += 1 }
+            let leaf = at
+            for i in at..end { if line.byte(i) == '/' { leaf = i + 1u64 } }
+            out.push(line[leaf..end])
+            at = end
+        } else {
+            let next = at + 1u64
+            while next < line.len() && (line.byte(next) & 0xC0u8) == 0x80u8 { next += 1 }
+            out.push(line[at..next])
+            at = next
+        }
+    }
+    if out.len() <= CONE_REASON_MAX { return out }
+    let cut: u64 = CONE_REASON_MAX
+    while cut > 0u64 && (out.byte(cut) & 0xC0u8) == 0x80u8 { cut -= 1 }
+    "${out[0u64..cut]}..."
+}
+
+/// Run `blood cone` over the package `name`, with what it depends on beside it.
+priv fn cone_record_run(ws_root: str, lock: blood.drive_core.PackageLock, name: str, hasher: ConeHasher) -> Result<ConeReport, str> needs { std.os.Libc } {
+    let scratch: str = try { blood.drive_core.scratch_work_dir("blood-cone-lock")? } catch {
+        blood.drive_core.IoFailed { .. } => return .Err("cannot create a scratch directory")
+    }
+    defer { run_remove_tree_quiet(scratch) }
+    let why = cone_record_scratch(ws_root, scratch, cone_record_closure(lock, name))
+    if why != "" { return .Err(why) }
+    let cmd = std.sys.command(hasher.exe)
+    cmd.args = ["cone", "--defs", "--json", "--db", "$scratch/.blood/store", name.clone()]
+    cmd.cwd = scratch.clone()
+    cmd.timeout_ns = CONE_RECORD_TIMEOUT_NS
+    let ran: Option<std.sys.Output> = provide { std.sys.SystemProcess } { (try std.sys.Process.run_status(cmd)).ok() }
+    let .Some(out) = ran else { return .Err("cannot run the compiler") }
+    if out.timed_out { return .Err("hashing it took over ten minutes") }
+    let ok = match out.status { std.sys.Exit.Code { code } => code == 0, _ => false }
+    if ok {
+        return match try std.json.decode<ConeReport>(out.stdout.trim()) {
+            .Ok(report) => .Ok(report)
+            .Err(_) => .Err("`blood cone` printed something unreadable")
+        }
+    }
+    let said: str = match try std.json.decode<ConeChildFailure>(out.stdout.trim()) {
+        .Ok(failure) => if failure.diagnostics.len() != 0u64 { failure.diagnostics[0].clone() } else { failure.message.clone() }
+        .Err(_) => out.stderr.clone()
+    }
+    let reason = cone_record_reason(said)
+    .Err(if reason == "" { "`blood cone` failed" } else { reason })
+}
+
+/// The definitions of `names` that other packages can name, by label, each with its package.
+priv fn cone_public(names: [blood_core.DefName], decls: [V2Decl]) -> Map<str, str> {
+    let named = Set.new<blood_core.DefName>()
+    for name in names { let _ = named.insert(name.clone()) }
+    let out = Map.new<str, str>()
+    for d in decls {
+        if d.is_test || !named.contains(d.name) || blood.ingest.vis_is_private(d.store_name) || blood.emit.cdylib_is_test_file(d.path) { continue }
+        out.insert(cone_label(d.name), d.name.pkg.clone())
+    }
+    out
+}
+
+/// What the sidecar records of every definition in `surface` (name to package): its hash, or why it
+/// has none. A definition that is no function, `impl` or layer is left out, since it changes what
+/// one does only through that one's hash.
+priv fn cone_surface(surface: Map<str, str>, cones: Vec<ConeRow>, skipped: Vec<ConeSkip>, details: Map<str, blood.cone.Detail>) -> Vec<ConeSurface> {
+    let out: Vec<ConeSurface> = []
+    let seen = Set.new<str>()
+    for row in cones {
+        let .Some(pkg) = surface.get_cloned(row.name) else { continue }
+        let _ = seen.insert_str_view(row.name)
+        let listed = ConeSurface { pkg, function: blood.drive_core.ConeLockFn { name: row.name.clone(), def: row.def.clone() } }
+        if details.get_cloned(row.name) is .Some(detail) {
+            listed.own = detail.own.hex()
+            listed.calls = [ConeSurfaceCall { name: c.name.clone(), def: c.code.hex() } for c in detail.calls]
+            listed.loose = [ConeSurfaceCall { name: c.name.clone(), def: c.code.hex() } for c in detail.loose]
+        }
+        out.push(move listed)
+    }
+    for skip in skipped {
+        let .Some(pkg) = surface.get_cloned(skip.name) else { continue }
+        let _ = seen.insert_str_view(skip.name)
+        if skip.reason == CONE_NOT_CODE { continue }
+        out.push(ConeSurface { pkg, function: blood.drive_core.ConeLockFn { name: skip.name.clone(), why: skip.reason.clone() } })
+    }
+    for name in surface.keys_view() {
+        if seen.contains(name) { continue }
+        let .Some(pkg) = surface.get_cloned(name) else { continue }
+        out.push(ConeSurface { pkg, function: blood.drive_core.ConeLockFn { name: name.clone(), why: "no hash was read for it" } })
+    }
+    out
+}
+
+/// The digest of the C each package of `surface` links. `def` leaves it out, so it is recorded once
+/// for the package, with the functions C can call back. Files of one package link the same.
+priv fn cone_surface_c(
+    root: str,
+    surface: Map<str, str>,
+    decls: [V2Decl],
+    ids: Map<blood_core.DefName, blood_core.DefId>,
+    mut owner: blood.store_v2.Session,
+    mut disk: blood.drive_core.Disk,
+    lib: QueryStd,
+    sites: ImportSites,
+    staged: bool,
+    records: u64,
+    request: blood.query.QueryRequest,
+    mut out: Vec<ConeSurfaceC>,
+    fmt: blood.diag.RenderFormat,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let raw = request.parameters.get_cloned(blood.query.close_target_key()) ?? return .Err(cone_error("cone_gap", "missing target", fmt))
+    let target = blood_core.unpacked<blood.query.CloseTarget>(raw) ?? return .Err(cone_error("cone_gap", "invalid target", fmt))
+    let resolver = blood.drive_core.PkgNativeResolver.new(root, .None)
+    let none = blood.cone.def_beside(.None, [])
+    let done = Set.new<str>()
+    for d in decls {
+        if surface.get_cloned(cone_label(d.name)) != .Some(d.name.pkg.clone()) || !done.insert_str_view(d.name.pkg) { continue }
+        let link = try { resolver.resolve(mut disk, d.path, target.triple, true)? } catch {
+            err => return .Err(cone_error("cone_gap", qv2_workspace_fault_text(err), fmt))
+        }
+        match cone_def_beside(link, decls, ids, mut owner, mut disk, lib, sites, staged, records, request, fmt) {
+            .Ok(.Ok(hash)) => if !hash.eq(none) { out.push(ConeSurfaceC { pkg: d.name.pkg.clone(), digest: hash.hex() }) }
+            .Ok(.Err(why)) => out.push(ConeSurfaceC { pkg: d.name.pkg.clone(), why: cone_record_reason(why) })
+            .Err(refused) => return .Err(refused)
+        }
+    }
+    .Ok(())
+}
+
+/// `d` as `report` describes it: every definition other packages can name, with its hash or why it
+/// has none, and the C the package links.
+priv fn cone_record_entry(lock: blood.drive_core.PackageLock, d: blood.drive_core.LockedDep, report: ConeReport) -> ConeHashed {
+    let entry = blood.drive_core.ConeLockPackage {
+        name: d.name.clone(),
+        hash: d.hash.clone(),
+        deps_hash: blood.drive_core.cone_lock_deps_hash(lock, d.name),
+    }
+    for c in report.linked_c {
+        if c.pkg == d.name { entry.linked_c = c.digest.clone(); entry.linked_c_why = c.why.clone() }
+    }
+    let details = Map.new<str, blood.cone.Detail>()
+    let functions: Vec<blood.drive_core.ConeLockFn> = []
+    for s in report.surface {
+        if s.pkg != d.name { continue }
+        functions.push(s.function.clone())
+        if cone_surface_detail(s) is .Some(detail) { details.insert(s.function.name.clone(), move detail) }
+    }
+    entry.functions = move functions
+    ConeHashed { entry, details }
+}
+
+/// The detail `s` carries, when it carries one that reads.
+priv fn cone_surface_detail(s: ConeSurface) -> Option<blood.cone.Detail> {
+    let own = (try blood.Hash.from_hex(s.own)).ok() ?? return .None
+    let calls: Vec<blood.cone.Callee> = []
+    for c in s.calls {
+        let code = (try blood.Hash.from_hex(c.def)).ok() ?? return .None
+        calls.push(blood.cone.Callee { key: c.name.clone(), name: c.name.clone(), code })
+    }
+    let loose: Vec<blood.cone.Callee> = []
+    for c in s.loose {
+        let code = (try blood.Hash.from_hex(c.def)).ok() ?? return .None
+        loose.push(blood.cone.Callee { key: c.name.clone(), name: c.name.clone(), code })
+    }
+    .Some(blood.cone.Detail { own, calls, loose })
+}
+
+/// Each of `todo` hashed by one run apiece: a package that fails takes no other with it, and the
+/// compiler's memory is bounded by the largest package rather than their sum. Says which packages
+/// it starts on, because a large one takes some seconds; `which` says what of them.
+priv fn cone_record_hash(ws_root: str, lock: blood.drive_core.PackageLock, todo: Vec<str>, hasher: ConeHasher, which: str) -> Vec<ConeHashed> needs { std.os.Libc } {
+    let out: Vec<ConeHashed> = []
+    if todo.len() == 0u64 { return out }
+    let start = "note: hashing the functions of $which${std.text.join(todo, ", ")}"
+    provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(start) }
+    let wanted = Set.new<str>()
+    for name in todo { let _ = wanted.insert_str_view(name) }
+    for d in lock.deps {
+        if !wanted.contains_str(d.name) { continue }
+        match cone_record_run(ws_root, lock, d.name, hasher) {
+            .Ok(report) => out.push(cone_record_entry(lock, d, report))
+            .Err(why) => out.push(ConeHashed { entry: blood.drive_core.ConeLockPackage {
+                name: d.name.clone(),
+                hash: d.hash.clone(),
+                deps_hash: blood.drive_core.cone_lock_deps_hash(lock, d.name),
+                not_hashed: why.clone(),
+            } })
+        }
+    }
+    out
+}
+
+/// This executable, and what the sidecar says of the hashes it makes. A hash of definitions as
+/// written doesn't depend on the build that made it: a change to what is hashed changes its prefix,
+/// which is the format.
+priv fn cone_record_hasher(ws_root: str, db: str) -> Option<ConeHasher> needs { std.os.Libc } {
+    let exe: str = provide { std.sys.SystemProcess } { (try std.sys.Process.self_path()).ok() ?? "" }
+    let std_id = cone_record_std(ws_root, db)
+    if exe == "" || std_id == "" { return .None }
+    let format: str = blood.cone.DEF_PREFIX[0u64..blood.cone.DEF_PREFIX.len() - 1u64].clone()
+    .Some(ConeHasher { exe, format, blood_version: blood.BLOOD_VERSION.clone(), std_id })
+}
+
+/// Whether the hashes in `cones` can be compared with ones `hasher` makes. A function's hash covers
+/// the standard library it reaches, so another `std` would read as a change in the package.
+priv fn cone_record_comparable(cones: blood.drive_core.ConeLock, hasher: ConeHasher) -> bool {
+    cones.format == hasher.format && cones.blood_version == hasher.blood_version && cones.std == hasher.std_id
+}
+
+/// What the standard library this command compiles against is called: the digest of the
+/// checkout's own `std`, else of the sealed store's manifest, and `""` when it can't be read.
+priv fn cone_record_std(ws_root: str, db: str) -> str needs { std.os.Libc } {
+    let disk = blood.drive_core.system_disk()
+    let digest: Option<str> = try {
+        if has_std_manifest_at(mut disk, ws_root) {
+            "blake3:${blood.drive.pkg_tree_at(pkg_cli_join(ws_root, "std"))?.hex()}"
+        } else {
+            match resolve_std_store(mut disk, db, ws_root)? {
+                .Some(store) => {
+                    let bytes = blood.drive_core.disk_read(mut disk, "$store/$K2_MANIFEST_NAME")?
+                    "blake3:${blood.digest("blood.cone.lock.std.v1", bytes.view_of()).hex()}"
+                }
+                .None => "none"
+            }
+        }
+    }
+    digest ?? ""
+}
