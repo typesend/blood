@@ -546,7 +546,8 @@ priv fn exec_pkg_update(start_dir: str, req: PkgUpdateRequest, frozen: bool, off
             pkg_cli_commit_files(ws_root, "", .None, [], false, lock_path, orig_lock, pkg_cli_bytes(new_lock_text), true, ws_guards, exp_dirs)?
         }
         let label = req.name ?? ""
-        pkg_cli_render_mutate("update", req.dry_run, false, lock_changed, label, "", delta, fmt, false)
+        let rendered = pkg_cli_render_mutate("update", req.dry_run, false, lock_changed, label, "", delta, fmt, false)
+        if req.dry_run { cone_upgrade_dry_run(ws_root, prior_lock, lock, rendered, fmt) } else { rendered }
     } catch {
         PkgFault { why } => pkg_cli_err("update", fmt, why)
     }

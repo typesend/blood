@@ -64,32 +64,45 @@ priv fn cone_record_mode(req: PkgRequest, no_write: bool) -> ConeRecordMode {
     else { .Record }
 }
 
-/// `blood pkg ...`, then the sidecar. `frozen`, `offline` and a read-only store don't write it.
+/// `blood pkg ...`, then the sidecar, then what the command changed in the functions of the
+/// packages it moved. `frozen`, `offline` and a read-only store don't write the sidecar.
 priv fn exec_pkg_cone_lock(req: PkgRequest, offline: bool, frozen: bool, read_only: bool, db: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
     let mode = cone_record_mode(req.clone(), offline || frozen || read_only)
     // `lock` and `fetch` work on the directory they run in; the others on the workspace above it.
     let ws_root: str = if req is (PkgRequest.Lock | PkgRequest.Fetch) { "." } else { pkg_cli_locate_ws(".").0.clone() }
     let lock_path = pkg_cli_join(ws_root, "package.lock")
     let before = cone_record_locked(lock_path)
+    // Read before anything rewrites it: the upgrade report needs what was recorded before.
+    let recorded = cone_record_read(ws_root)
     let out = exec_pkg_with_opts(req, frozen, offline, fmt)
     if out.code != 0u8 || mode is .Leave { return out }
     let .Some((lock_text, lock)) = cone_record_locked(lock_path) else { return out }
     let prior = match before { .Some((_, held)) => held, .None => blood.drive_core.PackageLock {} }
+    let moved = cone_moved(prior, lock)
+    let hasher: Option<ConeHasher> = if mode is .Report && moved.len() == 0u64 { .None } else { cone_record_hasher(ws_root, db) }
     let made: Vec<ConeHashed> = []
     let notes: Vec<str> = if mode is .Report {
         cone_record_report(ws_root, lock)
     } else {
-        match cone_record_hasher(ws_root, db) {
-            .Some(found) => cone_record_write(ConeSite { ws_root: ws_root.clone(), lock_text }, lock, prior, found, mode is .Retry, mut made)
+        match hasher {
+            .Some(found) => cone_record_write(ConeSite { ws_root: ws_root.clone(), lock_text }, lock, prior.clone(), found, mode is .Retry, mut made)
             .None => ["note: ${blood.drive_core.CONE_LOCK_FILE} was not written: this compiler or its standard library can't be identified"]
         }
     }
     cone_record_say(notes)
-    out
+    cone_upgrade_attach(out, cone_upgrade(ws_root, prior, lock, recorded, made, hasher), fmt)
 }
 
 priv fn cone_record_say(notes: Vec<str>) needs { std.os.Libc } {
     for note in notes { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(note) } }
+}
+
+/// The sidecar as it is now, when this compiler can read it.
+priv fn cone_record_read(ws_root: str) -> Option<blood.drive_core.ConeLock> needs { std.os.Libc } {
+    match blood.drive_core.read_cone_lock(pkg_cli_join(ws_root, blood.drive_core.CONE_LOCK_FILE)) {
+        .Read { lock } => .Some(lock.clone())
+        _ => .None
+    }
 }
 
 /// `package.lock` and its text, empty when there is none; `.None` when it can't be read, which the
