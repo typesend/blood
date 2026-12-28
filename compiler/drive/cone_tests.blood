@@ -1,0 +1,71 @@
+/// `blood cone` over whole programs: renames keep a cone, behavior moves it, and C counts.
+namespace blood.drive;
+
+priv fn cone_at(root: str, db: str, target: str) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault } {
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    let lib = QueryStd {}
+    let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 1, c: 1, d: 77 }, "")?
+    let req = ConeRequest { targets: [target.clone()] }
+    exec_cone(b2b_inv(db, .Cone { req: req.clone() }), root, mut lib, id, req, mut prof)?
+}
+
+/// The cone of `app.go` when `src` is the whole program, or what was printed instead.
+priv fn cone_of(dir: str, src: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault } {
+    b2b_put("$dir/app", "package.blood", "Package { name: \"app\" }\n")
+    b2b_put("$dir/app", "lib.blood", "namespace app\n$src")
+    let out = cone_at("$dir/app", "$dir/db", "app.go")?
+    if out.code == 0 { out.text[0u64..70u64].clone() } else { out.text }
+}
+
+test "renaming locals, helpers, types and fields keeps a cone, and changing behavior moves it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-names")?
+        defer { std.os.remove_all(dir) ?? () }
+        let base = cone_of(dir, "struct P { x: u64, y: u64 }\npriv fn area(p: P) -> u64 { p.x * p.y }\npub fn go(n: u64) -> u64 { let p = P { x: n, y: 3 }; area(p) }\n")?
+        assert base.starts_with(blood.cone.CONE_PREFIX)
+        let renamed = cone_of(dir, "struct Box { w: u64, h: u64 }\npriv fn size(b: Box) -> u64 { b.w * b.h }\npub fn go(k: u64) -> u64 { let b = Box { w: k, h: 3 }; size(b) }\n")?
+        assert renamed == base
+        let documented = cone_of(dir, "\n/// Two sides.\nstruct P { x: u64, y: u64 }\n\npub fn go(n: u64) -> u64 { let p = P { x: n, y: 3 }; area(p) }\n// moved below its caller\npriv fn area(p: P) -> u64 { p.x * p.y }\n")?
+        assert documented == base
+        let edited = cone_of(dir, "struct P { x: u64, y: u64 }\npriv fn area(p: P) -> u64 { p.x * p.x }\npub fn go(n: u64) -> u64 { let p = P { x: n, y: 3 }; area(p) }\n")?
+        assert edited.starts_with(blood.cone.CONE_PREFIX)
+        assert edited != base
+    }
+}
+
+test "editing a C source or a header it includes moves the cone" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-c")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", ffi: Ffi { symbols: [\"magic\"], common: Link { c_sources: [\"m.c\"] } } }\n")
+        b2b_put(root, "lib.blood", "namespace app\nextern service C { fn magic() -> i32 = \"magic\" }\npub fn main() { provide { C } { let _ = C.magic() } }\n")
+        b2b_put(root, "m.c", "#include \"m.h\"\nint magic(void) { return M; }\n")
+        b2b_put(root, "m.h", "#define M 1\n")
+        let base = cone_at(root, "$dir/db", "app.main")?
+        assert base.code == 0
+        assert base.text.starts_with(blood.cone.CONE_PREFIX)
+        assert cone_at(root, "$dir/db", "app.main")?.text == base.text
+        b2b_put(root, "m.h", "#define M 2\n")
+        let header = cone_at(root, "$dir/db", "app.main")?
+        assert header.code == 0
+        assert header.text != base.text
+        b2b_put(root, "m.c", "#include \"m.h\"\nint magic(void) { return M + 1; }\n")
+        let source = cone_at(root, "$dir/db", "app.main")?
+        assert source.code == 0
+        assert source.text != header.text
+    }
+}
+
+test "a generic function is reported as having no cone of its own" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-generic")?
+        defer { std.os.remove_all(dir) ?? () }
+        b2b_put("$dir/app", "package.blood", "Package { name: \"app\" }\n")
+        b2b_put("$dir/app", "lib.blood", "namespace app\npub fn same<T>(move x: T) -> T { x }\n")
+        let out = cone_at("$dir/app", "$dir/db", "app.same")?
+        assert out.code == 0
+        assert out.text.contains(CONE_GENERIC)
+        assert cone_at("$dir/app", "$dir/db", "app.nope")?.code == 1
+    }
+}

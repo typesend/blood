@@ -1,0 +1,125 @@
+/// The hash over hand-built graphs: what may move a cone, and what must not. Whole programs are
+/// covered by `compiler/drive/cone_tests.blood`.
+namespace blood.cone;
+
+priv fn leaf(n: u64) -> blood.Hash { blood.digest("blood.cone.test", blood_core.packed(n).view_of()) }
+
+/// A graph whose node `i` has own bytes `locals[i]` and refers to `edges[i]`, in order.
+priv fn wired(locals: Vec<u64>, edges: Vec<Vec<u64>>) -> Graph {
+    let g = Graph {}
+    for i in 0..locals.len() {
+        g.place.push(i)
+        g.local.push(leaf(locals[i]))
+        for to in edges[i] { g.to.push(to) }
+        g.mid.push(g.to.len())
+        g.at.push(g.to.len())
+    }
+    g
+}
+
+priv fn cones(locals: Vec<u64>, edges: Vec<Vec<u64>>) -> Vec<blood.Hash> { solved(wired(locals, edges)) }
+
+priv fn solved(g: Graph) -> Vec<blood.Hash> {
+    let out: Vec<blood.Hash> = []
+    for h in solve(g) { if h is .Some(cone) { out.push(cone) } }
+    assert out.len() == g.local.len()
+    out
+}
+
+/// A ring of `n` nodes with equal bytes, except the node at `odd`.
+priv fn ring(n: u64, odd: u64) -> Vec<blood.Hash> {
+    cones([if i == odd { 1 } else { 0 } for i in 0..n], [[(i + 1) % n] for i in 0..n])
+}
+
+test "numbering the same graph another way keeps every cone" {
+    // main -> f, g; f -> h; g -> h
+    let a = cones([10, 11, 12, 13], [[1, 2], [3], [3], []])
+    let b = cones([13, 12, 10, 11], [[], [0], [3, 1], [0]])
+    assert a[0] == b[2]
+    assert a[1] == b[3]
+    assert a[2] == b[1]
+    assert a[3] == b[0]
+}
+
+test "an edit moves its own cone and its callers', and no others" {
+    let before = cones([10, 11, 12, 13], [[1, 2], [3], [], []])
+    let after = cones([10, 11, 12, 99], [[1, 2], [3], [], []])
+    assert before[3] != after[3]
+    assert before[1] != after[1]
+    assert before[0] != after[0]
+    assert before[2] == after[2]
+}
+
+test "the order code refers to things in is part of it" {
+    let a = cones([10, 11, 12], [[1, 2], [], []])
+    let b = cones([10, 11, 12], [[2, 1], [], []])
+    assert a[0] != b[0]
+}
+
+/// Node 2 refers to nodes 0 and 1 through unordered edges, listed as `order`.
+priv fn loose(order: Vec<u64>) -> blood.Hash {
+    let g = wired([11, 12], [[], []])
+    g.local.push(leaf(10))
+    g.mid.push(g.to.len())
+    for to in order { g.to.push(to) }
+    g.at.push(g.to.len())
+    solved(g)[2]
+}
+
+test "call-graph edges without an order hash the same in any order" {
+    assert loose([0, 1]) == loose([1, 0])
+    assert loose([0, 1]) != cones([11, 12, 10], [[], [], [0, 1]])[2]
+}
+
+test "a cycle hashes the same from any starting member" {
+    let a = cones([10, 11, 12], [[1], [2], [0]])
+    let b = cones([12, 10, 11], [[1], [2], [0]])
+    assert a[0] == b[1]
+    assert a[1] == b[2]
+    assert a[2] == b[0]
+}
+
+test "members of one cycle that behave differently have different cones" {
+    // Two functions with equal bytes call each other; only one also reaches 7.
+    let a = cones([0, 0, 7, 8], [[1, 2], [0, 3], [], []])
+    assert a[0] != a[1]
+    let swapped = cones([0, 0, 8, 7], [[1, 2], [0, 3], [], []])
+    assert a[0] == swapped[1]
+    assert a[1] == swapped[0]
+}
+
+test "members of one cycle that behave alike share a cone" {
+    let a = cones([0, 0], [[1], [0]])
+    assert a[0] == a[1]
+}
+
+test "one odd member far round a ring still tells every member apart" {
+    let r = ring(40, 0)
+    for i in 0..r.len() { for j in i + 1..r.len() { assert r[i] != r[j] } }
+}
+
+test "rings that agree for many steps still have different cones" {
+    // The node just after the odd one sees the same bytes for 29 steps in both rings.
+    assert ring(30, 0)[1] != ring(31, 0)[1]
+}
+
+test "an edit anywhere in a cycle moves every member and every caller" {
+    let before = cones([10, 11, 12, 13], [[1], [2], [1, 3], []])
+    let after = cones([10, 11, 12, 99], [[1], [2], [1, 3], []])
+    for i in 0..before.len() { assert before[i] != after[i] }
+}
+
+priv fn two_fields(x: str, y: str, tx: u32, ty: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_layout(mut out, .Struct {
+        id: blood.link.layout_id_content(leaf(x.len)), defs: [],
+        fields: [compiler.BirField { name: x.clone(), ty: tx }, compiler.BirField { name: y.clone(), ty }],
+        field_ranges: [.None, .None], types: [.Bool, .Str],
+    })
+    out
+}
+
+test "a layout hashes its fields' types and order and not their names" {
+    assert two_fields("a", "b", 0, 1) == two_fields("left", "right", 0, 1)
+    assert two_fields("a", "b", 0, 1) != two_fields("a", "b", 1, 0)
+}

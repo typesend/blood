@@ -12,7 +12,7 @@ pub const DRIVE_DEFAULT_BRANCH: str = "main"
 /// Every subcommand verb recognized by the new driver.
 @derive(Copy)
 pub enum CommandVerb {
-    New, Load, Check, Lint, Test, Bench, Show, Build, Run, Profile, Pkg, Cache,
+    New, Load, Check, Lint, Test, Bench, Show, Build, Run, Profile, Cone, Pkg, Cache,
     Toolchain, Update, Lsp, Map, Guide, Rewrite,
 }
 
@@ -70,7 +70,7 @@ pub struct VerbSpec {
     accepts_frozen: bool = true
 }
 
-pub const VERB_SPECS: [VerbSpec; 18] = [
+pub const VERB_SPECS: [VerbSpec; 19] = [
     VerbSpec { kind: CommandVerb.New, verb: "new", args_help: "[PATH] [--name PKG] [--lib | --workspace]", flags: "--name= --lib --workspace", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec { kind: CommandVerb.Pkg, verb: "pkg", args_help: "add|remove|update|lock|fetch|why|info|search", flags: "--name= --test --path= --tag= --branch= --rev= --hash= --caps=+ --allow-ffi --allow-callback=+ --dry-run --offline", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false },
     VerbSpec { kind: CommandVerb.Cache, verb: "cache", args_help: "prune [--max-gb N] [--dry-run]", flags: "--max-gb= --dry-run", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_store_branch: false },
@@ -96,6 +96,7 @@ pub const VERB_SPECS: [VerbSpec; 18] = [
     VerbSpec { kind: .Build, verb: "build", args_help: "[ENTRY] [-o OUT] [--dev | --release] [--emit exe|dylib|cdylib|staticlib|ir | --export-rt] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--pgo off|generate[=DIR]|use=PATH] [--asan | --tsan | --ubsan] [--symbols] [--emit-header PATH] [--rt-prefix NAME] [--state-type TYPE] [--target TRIPLE] [--offline]", flags: "--dev --release --emit= --export-rt --opt= --lto= --pgo= --asan --tsan --ubsan --symbols --emit-header= --rt-prefix= --state-type= -o= --target= --offline", hidden_flags: "--strip-blame --no-fallback --dylib --cdylib --staticlib --emit-ir --std-store=", store_policy: .SyncWorkspace, stage: .Emit, identity: true },
     VerbSpec { kind: CommandVerb.Run, verb: "run", args_help: "[--dev | --release] [--symbols] [--target TRIPLE] [--offline] [ENTRY | FILE.blood] [-- ARGS...]", flags: "--dev --release --symbols --target= --offline", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.Emit, identity: true, supports_json: false },
     VerbSpec { kind: CommandVerb.Profile, verb: "profile", args_help: "[ENTRY|TARGET...] [--bin PATH] [--profdata PATH] [--cdylib] [--static] [--release] [--sample] [--lines] [--callers SUBSTR] [--sampler MODE] [--folded PATH] [--samply] [--prove] [--alloc] [--heap-live] [--against CMD] [--threads LIST] [--fn SUBSTR] [--asm] [--diff-asm PATH[:SYM]] [--mca] [--limit N] [--runs N] [--warmup N] [--allow-exit CODES] [--no-checksum] [--bytes N] [--sums TSV] [--save TAG|PATH] [--compare TAG|PATH] [--target TRIPLE] [-- ARGS...]", flags: "--bin= --cdylib --static --release --sample --lines --callers= --sampler= --folded= --samply --prove --against= --asm --diff-asm= --mca --alloc --heap-live --threads= --fn= --limit= --runs= --warmup= --allow-exit= --no-checksum --bytes= --sums= --save= --compare= --target= --profdata=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
+    VerbSpec { kind: .Cone, verb: "cone", args_help: "NAME|FILE|DIR|PKG...", flags: "", store_policy: .SyncWorkspace, stage: .Check, identity: true },
     VerbSpec { kind: CommandVerb.Map, verb: "map", args_help: "[PATH|GLOB...] [--in DIR]... [--file PATH]... [--sig] [--docs] [--deps] [--hotspots] [--smells] [--outline] [--kind fn|type|trait|impl|test] [--names] [--all] [--limit N]", flags: "--sig --docs --deps --hotspots --smells --outline --kind= --names --all --in=+ --file=+ --limit=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
     VerbSpec { kind: CommandVerb.Guide, verb: "guide", args_help: "[topic|list]", flags: "", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec {
@@ -159,6 +160,8 @@ pub enum Command {
     Build { entry: str, out: str, target: str = "", dev: bool = false, symbols: bool = false, strip_blame: bool = false, no_fallback: bool = false, kind: blood.drive_core.LinkKind = blood.drive_core.LinkKind.Executable, state_type: Option<str> = Option.None, emit_header: Option<str> = Option.None, emit_ir: bool = false, rt_prefix: str = "", sanitizer: compiler.Sanitizer = compiler.Sanitizer.None, lto: Option<blood.drive_core.LtoMode> = Option.None, pgo: Option<blood.drive_core.PgoMode> = Option.None, opt: Option<blood.drive_core.OptLevel> = Option.None }
     Run { target_entry: str = "", dev: bool = true, symbols: bool = false, target: str = "", args: Vec<str> = [] }
     Profile { req: ProfileRequest }
+    /// `blood cone`: the cone identity of each function, test or entry named.
+    Cone { req: ConeRequest }
     Pkg { req: PkgRequest, offline: bool = false }
     /// `blood cache prune`: trim the shared host cache and the active `--db` project store's
     /// rebuildable `k2-objects`, `k2-objects/object_receipt`, `k2-objects/thinlto`,
@@ -732,6 +735,10 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
             let target = parse_target_triple(verb, split)?
             Command.Run { target_entry, dev: !has_release, symbols: split.switches.contains("--symbols"), target, args: child_args }
         }
+        .Cone => {
+            if split.positionals.len() == 0 { fail CliError.MissingOperand { verb: verb.clone(), what: "NAME, FILE, DIR or PKG" } }
+            Command.Cone { req: ConeRequest { targets: split.positionals.clone() } }
+        }
         CommandVerb.Profile => {
             let bin_opt: Option<str> = match split.values.lookup("--bin") {
                 Option.Some(raw) => {
@@ -1216,7 +1223,7 @@ pub struct EverydayVerb {
     blurb: str
 }
 
-pub const EVERYDAY_VERBS: [EverydayVerb; 12] = [
+pub const EVERYDAY_VERBS: [EverydayVerb; 13] = [
     EverydayVerb { verb: "new", blurb: "create a package, library, or workspace (--lib, --workspace)" },
     EverydayVerb { verb: "check", blurb: "typecheck & ownership" },
     EverydayVerb { verb: "test", blurb: "run tests (-k, --list, --release, --guard, --asan/--tsan/--ubsan, --seed, --fuzz, --replay)" },
@@ -1225,6 +1232,7 @@ pub const EVERYDAY_VERBS: [EverydayVerb; 12] = [
     EverydayVerb { verb: "lint", blurb: "soundness, style & dead-code lints (--fix)" },
     EverydayVerb { verb: "map", blurb: "workspace tree, module deps & outline (many PATH|GLOB)" },
     EverydayVerb { verb: "show", blurb: "inspect symbols in one call: source, --sig, --callers" },
+    EverydayVerb { verb: "cone", blurb: "identity of code and everything it runs" },
     EverydayVerb { verb: "profile", blurb: "1-screen runtime + compiler performance diagnosis" },
     EverydayVerb { verb: "bench", blurb: "statistical benchmark harness & regression gate" },
     EverydayVerb { verb: "pkg", blurb: "manage dependencies (add, remove, update, lock, fetch, why, info, search)" },
@@ -1239,7 +1247,7 @@ pub struct HelpGroup {
 }
 
 pub const HELP_GROUPS: [HelpGroup; 3] = [
-    HelpGroup { title: "Everyday", verbs: "check test build run lint map show profile bench" },
+    HelpGroup { title: "Everyday", verbs: "check test build run lint map show cone profile bench" },
     HelpGroup {
         title: "Project & Packages",
         verbs: "new load pkg cache toolchain update lsp rewrite",
@@ -1977,6 +1985,7 @@ pub fn parse_args(args: Vec<str>, default_db: str, default_format: blood.diag.Re
         | CommandVerb.Build
         | CommandVerb.Run
         | CommandVerb.Profile
+        | .Cone
         | CommandVerb.Cache
         | CommandVerb.Toolchain
         | CommandVerb.Update

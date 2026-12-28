@@ -1,0 +1,51 @@
+/// The digest of the C a program links, for its cone identity (`compiler/cone/cone.blood`).
+namespace blood.emit;
+
+/// Domain of `native_cone_digest`.
+priv const NATIVE_CONE_DOMAIN: str = "blood.cone.native.v1"
+
+/// Everything `link` compiles or links beside Blood code, or `None` when it names nothing.
+///
+/// Covers each C source and every header and `#embed` file it reaches (the walk `--emit-ir` stages
+/// a portable build from, which refuses an include it cannot follow), the flags each compiles
+/// under, and the bytes of every library found in the package's own `lib_dirs`. A library only the
+/// system provides is known by name alone: the host decides what it holds.
+///
+/// Sources keep their package-relative paths, because C can observe them; no absolute path enters.
+pub fn native_cone_digest(mut disk: blood.drive_core.Disk, link: NativeLinkSpec) -> Option<blood.Hash> needs { std.os.Libc } fails { EmitFault } {
+    let inputs = link.inputs
+    if link.c_sources.len() + inputs.native_objs.len() + inputs.libs.len() + inputs.frameworks.len() + inputs.ld_flags.len() == 0 {
+        return .None
+    }
+    let plan = emit_ir_prepare_native(mut disk, link)?
+    let collected = emit_ir_collect_native(mut disk, link.c_sources, plan)?
+    let out: Vec<u8> = []
+    let files: Vec<(str, blood.Hash)> = [(f.rel.clone(), blood.digest(NATIVE_CONE_DOMAIN, f.bytes.view_of())) for f in collected.files]
+    // cache-key: order-independent: a file is named by its path; `sources` below keeps link order
+    files.sort_by({ a, b => a.0.cmp(b.0) })
+    bind.Pack.pack(files, mut out.items)
+    bind.Pack.pack(collected.sources.len(), mut out.items)
+    for s in collected.sources { bind.Pack.pack(s.staged, mut out.items); bind.Pack.pack(s.group, mut out.items) }
+    for g in plan.groups { bind.Pack.pack(g.flags, mut out.items); bind.Pack.pack(g.root_ids, mut out.items) }
+    for path in inputs.native_objs {
+        bind.Pack.pack(blood.digest(NATIVE_CONE_DOMAIN, emit_ir_read_bytes(mut disk, path)?.view_of()), mut out.items)
+    }
+    bind.Pack.pack(inputs.libs, mut out.items)
+    bind.Pack.pack(inputs.frameworks, mut out.items)
+    bind.Pack.pack(inputs.ld_flags, mut out.items)
+    for dir in inputs.lib_dirs {
+        for lib in inputs.libs {
+            for os in [NativeLibOs.Apple, NativeLibOs.Windows, NativeLibOs.Elf] {
+                for name in native_lib_cands(lib, os) {
+                    let bytes = try { blood.drive_core.disk_read(mut disk, "$dir/$name")? } catch {
+                        std.NotFound => continue
+                        blood.drive_core.IoFailed { path, code } => fail EmitFault.Io { op: .Read, code, path }
+                    }
+                    bind.Pack.pack(name, mut out.items)
+                    bind.Pack.pack(blood.digest(NATIVE_CONE_DOMAIN, bytes.view_of()), mut out.items)
+                }
+            }
+        }
+    }
+    .Some(blood.digest(NATIVE_CONE_DOMAIN, out.view_of()))
+}

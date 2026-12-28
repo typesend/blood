@@ -106,6 +106,8 @@ fn qv2_b2b_runtime(
 pub enum Qv2Roots {
     /// Exact non-test definitions a `--prove` target resolved. None keeps the workspace scope.
     Defs(Vec<blood_core.DefName>)
+    /// Exact functions and tests `blood cone` identifies.
+    Cones(Vec<blood_core.DefName>)
     /// Every non-test declaration with one of these dotted names, such as a generated driver's
     /// entry. None keeps the workspace scope.
     Named(Vec<str>)
@@ -207,6 +209,11 @@ fn qv2_b2b_roots(mut disk: blood.drive_core.Disk, root: str, mut owner: blood.st
                 for i in 0..decls.len()
                 if !decls[i].is_test && exact.contains(decls[i].name)
             ]
+        }
+        .Cones(wanted) => {
+            let exact = Set.new<blood_core.DefName>()
+            for name in wanted { let _ = exact.insert(name.clone()) }
+            [i for i in 0..decls.len() if exact.contains(decls[i].name)]
         }
         Qv2Roots.Named(names) => {
             // A verb that reads the whole workspace asks for no root and keeps the workspace scope.

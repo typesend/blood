@@ -1,0 +1,255 @@
+/// `blood cone TARGET...`: the cone identity of functions, tests and entries.
+///
+/// A target is what `blood profile --prove` accepts: a dotted name, a file, a directory or a
+/// package. Each root is closed alone, exactly as it would be linked, so the cone printed for a
+/// function does not depend on what else was asked for. Read-only: it never moves the store's head.
+namespace blood.drive;
+
+pub struct ConeRequest { pub targets: Vec<str> }
+
+/// One identified root. `cone` is what running it depends on; `code` leaves out the runtime and
+/// the C it links, so two functions with one `code` are the same function under two names.
+@derive(std.Json)
+priv struct ConeRow { name: str, kind: str, cone: str, code: str }
+
+/// A definition the target names that has no cone of its own, and why.
+@derive(std.Json)
+priv struct ConeSkip { name: str, reason: str }
+
+@derive(std.Json)
+priv struct ConeReport { schema_version: u64 = 1, ok: bool = true, cones: Vec<ConeRow>, skipped: Vec<ConeSkip> }
+
+/// A selected definition before its access answer says whether it closes.
+priv struct ConeCandidate { priv name: blood_core.DefName, priv id: blood_core.DefId, priv is_test: bool, priv needs_check: bool }
+
+/// Roots linked in one session, with the digest of the C they link.
+priv struct ConeGroup { priv names: Vec<blood_core.DefName>, priv native: Option<blood.Hash> }
+
+priv const CONE_GENERIC: str = "generic: each instance has its own cone"
+priv const CONE_OPEN: str = "open: its caller chooses the layers it runs with"
+priv const CONE_NOT_CODE: str = "not a function or test"
+
+priv fn cone_error(kind: str, message: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    qv2_b2b_refusal("cone", kind, message, fmt)
+}
+
+priv fn cone_label(name: blood_core.DefName) -> str { blood.declared_join(name.ns, name.label) }
+
+priv fn cone_render(report: ConeReport, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if fmt is .Json { return blood.diag.Rendered.json(report, 0) }
+    let out = ""
+    for row in report.cones { out.push("${row.cone}  ${row.name}\n") }
+    for skip in report.skipped { out.push("${"-".repeat(70)}  ${skip.name} (${skip.reason})\n") }
+    blood.diag.Rendered { text: move out, code: 0 }
+}
+
+/// Sort the named definitions into roots to close and definitions that have no cone.
+priv fn cone_candidates(
+    mut owner: blood.store_v2.Session,
+    names: Vec<blood_core.DefName>,
+    tests: Set<blood_core.DefName>,
+    ids: Map<blood_core.DefName, blood_core.DefId>,
+    params: Map<blood_core.InputKey, Vec<u8>>,
+    mut skipped: Vec<ConeSkip>,
+) -> Result<Vec<ConeCandidate>, str> needs { std.sys.Fs } {
+    let out: Vec<ConeCandidate> = []
+    for name in names {
+        let label = cone_label(name)
+        let .Some(id) = ids.lookup(name) else { skipped.push(ConeSkip { name: label, reason: CONE_NOT_CODE }); continue }
+        if tests.contains(name) {
+            out.push(ConeCandidate { name: name.clone(), id, is_test: true, needs_check: false })
+            continue
+        }
+        let input = match qv2_member_form_result(mut owner, name, id) {
+            .Ok(value) => value
+            .Err(why) => {
+                if why != "missing form" { return .Err(why) }
+                skipped.push(ConeSkip { name: label, reason: CONE_NOT_CODE })
+                continue
+            }
+        }
+        let def: Option<blood.Def> = try {
+            .Some(blood.ingest.hydrate_slot_def(input.form, input.targets)?)
+        } catch {
+            blood.Unsupported => .None
+            blood.drive_core.Corrupt => return .Err("a stored definition is corrupt")
+        }
+        let reason = match def {
+            .Some(blood.Def { kind: .Fn { func }, .. }) => {
+                if func.intrinsic is .Some { "intrinsic: the compiler supplies its code" }
+                else if func.type_params.len() != 0 { CONE_GENERIC }
+                else {
+                    let wired = blood.query.entry_root_wires(func.params.len(), func.export_name is .Some)
+                        && blood.query.entry_allowed(name, input.visibility, prof_k2_pkg_meta(params, name.pkg))
+                    out.push(ConeCandidate { name: name.clone(), id, is_test: false, needs_check: func.services.len() != 0 && !wired })
+                    ""
+                }
+            }
+            _ => CONE_NOT_CODE
+        }
+        if reason != "" { skipped.push(ConeSkip { name: label, reason: reason.clone() }) }
+    }
+    .Ok(out)
+}
+
+/// The unit `prog` was closed from: the one test's own unit, not the dispatcher around it.
+priv fn cone_root_unit(prog: blood.query.ClosedBundle) -> Option<u64> {
+    match prog.entry {
+        .Main { entry_unit, .. } => .Some(entry_unit)
+        .Tests { cases, .. } => if cases.len() == 1 { prog.unit_by_id.lookup(cases[0].unit_id) } else { .None }
+        .Exports => .None
+    }
+}
+
+priv fn cone_row(prog: blood.query.ClosedBundle, name: str, native: Option<blood.Hash>, mut memo: blood.cone.Memo) -> ConeRow fails { blood.cone.Gap } {
+    let unit = cone_root_unit(prog) ?? fail blood.cone.Gap { reason: "it has no single root" }
+    let cones = blood.cone.cones_of(prog, [unit], mut memo)?
+    let whole = cones.root(prog, unit, native)?
+    let code = cones.code(unit) ?? fail blood.cone.Gap { reason: "its root is not in the program" }
+    ConeRow { name: name.clone(), kind: if prog.entry is .Tests { "test" } else { "fn" }, cone: blood.cone.text(whole), code: blood.cone.text(code) }
+}
+
+fn exec_cone(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, req: ConeRequest, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let fmt = inv.format
+    let disk = blood.drive_core.system_disk()
+    let request = qv2_request(inv.db, inv.cmd, identity)
+    request.copy_answers = false
+    let policy = if inv.read_only_store { blood.drive.admit.AdmitPolicy.frozen() }
+        else { blood.drive.admit.AdmitPolicy.ephemeral(blood.drive.admit.OracleMode.from_cache(request.mode)) }
+    let store_dir = k2_store_dir(inv.db)
+    let backing = query_std_backing(lib)
+    let opened = if policy.is_frozen() { admit_open_frozen(store_dir, blood.query.K2_WRITER, inv.branch, backing) }
+        else {
+            let stale = admit_stale_policy(mut disk, inv.db, inv.branch, root, query_std_upstream(lib))
+            admit_open_store(mut disk, policy, .Some(inv.db.clone()), store_dir, blood.query.K2_WRITER, inv.branch, .CreateIfMissing, inv.verb, backing, stale)
+        }
+    let owner = match opened {
+        .Ok(value) => value
+        .Err(err) => return qv2_b2b_open_err(err, fmt)
+    }
+    let phase = blood.drive_core.start_span(mut prof, .Discover)
+    defer { let _ = blood.drive_core.finish_span(mut prof, phase) }
+    let before = blood.query.CacheStamp.of(owner)
+    let prepared = try {
+        qv2_admit_checkout(mut disk, inv, root, mut lib, mut owner, mut request, mut prof, mut phase, .Some(identity.image))?
+    } catch {
+        HostRefusal { text, reason } => return qv2_host_refused(HostRefusal { text, reason }, fmt, 1)
+        _ => ?
+    }
+    let K2PreparedCheckout { program, decls: raw_decls, sites, edits_len, .. } = prepared
+    let decls = k2_prepared_decls(mut owner, request.cache_dir, move raw_decls, sites)
+    let zero = blood.query.as_digest(blood.zero_hash())
+    let observed = Map.with_capacity<str, blood_core.ContentDigest>(program.files.len())
+    for f in program.files { observed.insert_str_view(f.path, zero) }
+    let names = match prof_k2_prove_targets(root, observed, program, decls.view_of(), req.targets.view_of()) {
+        .Ok(value) => value
+        .Err(miss) => return cone_error("not_found", "no definition named `$miss`", fmt)
+    }
+    let entries = try { qv2_entries(mut owner)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
+    if qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) is .Err(refused) { return refused }
+    let staged = qv2_edited_from_staged(inv.db, before, request, sites)
+    let ids = Map.with_capacity<blood_core.DefName, blood_core.DefId>(entries.len())
+    for e in entries { ids.insert(e.name.clone(), e.id) }
+    let tests = Set.new<blood_core.DefName>()
+    for d in decls { if d.is_test { let _ = tests.insert(d.name.clone()) } }
+
+    let report = ConeReport { cones: [], skipped: [] }
+    let candidates = match cone_candidates(mut owner, names, tests, ids, request.parameters, mut report.skipped) {
+        .Ok(value) => value
+        .Err(why) => return qv2_b2b_host_fault(why, fmt)
+    }
+    // Check every candidate first, so a broken program reports its errors instead of a cone.
+    let products: Vec<blood_core.Product> = []
+    for c in candidates {
+        products.push(blood.query.member_product(c.id, .Check))
+        if c.needs_check { products.push(blood.query.member_product(c.id, .Access)) }
+    }
+    let by_pkg = Map.new<str, Vec<blood_core.DefName>>()
+    if products.len() != 0 {
+        let checking = request.clone()
+        checking.scope = .Roots(products)
+        prof_k2_attach_std_proofs(disk, lib, sites, staged, mut checking)
+        let cs = try { blood.query.QuerySession.inspect(owner.clone(), checking)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
+        defer cs.close()
+        if !cs.is_clean() { return cone_verdict(mut cs, sites, edits_len, checking, fmt) }
+        for c in candidates {
+            if c.needs_check {
+                let open = try { prof_k2_access_open(mut cs, c.id)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
+                if !(open is .Some(false)) { report.skipped.push(ConeSkip { name: cone_label(c.name), reason: CONE_OPEN }); continue }
+            }
+            by_pkg.push_entry(c.name.pkg.clone(), c.name.clone())
+        }
+        request.workers = checking.workers
+        request.proofs = move checking.proofs
+        request.std_proof_dir = move checking.std_proof_dir
+    }
+    let _ = blood.drive_core.advance_span(mut prof, mut phase, .Prepare)
+    request.parameters.insert(blood.query.close_root_mode_key(), blood_core.packed<blood.query.LinkRootMode>(.FunctionCone))
+    // C callbacks and FFI grants belong to one package and never mix, so a package that links C is
+    // closed alone. Every other package shares one session.
+    let plain: Vec<blood_core.DefName> = []
+    let groups: Vec<ConeGroup> = []
+    for pkg in by_pkg.keys_view() {
+        let wanted = by_pkg.lookup(pkg) ?? []
+        let probe = request.clone()
+        let roots = match qv2_b2b_roots(mut disk, root, mut owner, mut probe, .Cones(wanted.clone()), decls.view_of(), "", fmt, true) {
+            .Ok(value) => value
+            .Err(error) => return error
+        }
+        let native: Option<blood.Hash> = .None
+        let spec: Vec<u8> = []
+        for r in roots {
+            let this = blood_core.packed(r.native)
+            if spec == this { continue }
+            if spec.len() != 0 { return cone_error("cone_gap", "`$pkg` links its functions with different C", fmt) }
+            native = try { blood.emit.native_cone_digest(mut disk, r.native)? } catch {
+                fault => return cone_error("native_unread", "cannot follow the C `${r.name}` links: ${k2_emit_fault_label(fault)}", fmt)
+            }
+            spec = move this
+        }
+        if native is .None { for name in wanted { plain.push(name.clone()) } }
+        else { groups.push(ConeGroup { names: wanted, native }) }
+    }
+    if plain.len() != 0 { groups.push(ConeGroup { names: move plain, native: .None }) }
+    let memo = blood.cone.Memo.new()
+    for group in groups {
+        let linking = request.clone()
+        let roots = match qv2_b2b_roots(mut disk, root, mut owner, mut linking, .Cones(group.names.clone()), decls.view_of(), "", fmt, true) {
+            .Ok(value) => value
+            .Err(error) => return error
+        }
+        let cs = try { blood.query.QuerySession.inspect(owner.clone(), linking)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
+        defer cs.close()
+        if !cs.is_clean() { return cone_verdict(mut cs, sites, edits_len, linking, fmt) }
+        for r in roots {
+            let prog = try { cs.closed(r.product)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
+            let _ = blood.drive_core.advance_span(mut prof, mut phase, .Cone)
+            let row = try { cone_row(prog, r.name, group.native, mut memo)? } catch {
+                blood.cone.Gap { reason } => return cone_error("cone_gap", "`${r.name}` has no cone: $reason", fmt)
+            }
+            report.cones.push(row)
+            let _ = blood.drive_core.advance_span(mut prof, mut phase, .Prepare)
+        }
+    }
+    cone_render(report, fmt)
+}
+
+priv fn cone_verdict(mut cs: blood.query.QuerySession, sites: ImportSites, records: u64, request: blood.query.QueryRequest, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs } {
+    let contexts = query_issue_contexts(mut cs, sites)
+    if fmt is .Json { return qv2_json(mut cs, records, request, contexts, []) }
+    qv2_render_verdict(cs.result.issues.view_of(), fmt, "cone", contexts)
+}
+
+pub fn dispatch_cone(inv: CliInvocation, req: ConeRequest, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
+    let disk = blood.drive_core.system_disk()
+    try {
+        let (lib, root) = qv2_library(mut disk, inv, identity.image, mut prof)?
+        provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+            exec_cone(inv, root, mut lib, identity, req, mut prof)?
+        }
+    } catch {
+        CheckoutRootMismatch { text, .. } => cli_usage_refusal(text, inv.format)
+        blood.drive_core.BackingRefused { dir, .. } => qv2_b2b_host_fault("$dir: backing refused", inv.format)
+        blood.drive_core.IoFailed { path, code } => qv2_b2b_host_fault(blood.drive_core.io_code_text(path, code), inv.format)
+    }
+}
