@@ -1,0 +1,7 @@
+namespace lab
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let x: u64 = 200
+    let y = x + 100
+    std.sys.Stdio.write_out("$y\n")?
+}

@@ -1,0 +1,10 @@
+namespace lab
+
+pub trait Bump { fn bump(mut x: Self) }
+pub struct M { c: u64 }
+impl Bump for M { fn bump(mut x: Self) { x.c += 1 } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = M { c: 5 }
+    m.bump()
+    std.sys.Stdio.write_out("${m.c}\n")?
+}

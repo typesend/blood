@@ -1,0 +1,8 @@
+namespace lab
+
+pub service S { fn f() -> u64 }
+pub layer L: S { fn f() -> u64 { 5 } }
+fn use_it() -> u64 needs { S } { S.f() }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { L } { std.sys.Stdio.write_out("${use_it()}\n")? }
+}

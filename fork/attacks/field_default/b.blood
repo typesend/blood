@@ -1,0 +1,7 @@
+namespace lab
+
+pub struct M { a: u64 = 4 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = M {}
+    std.sys.Stdio.write_out("${m.a}\n")?
+}

@@ -1,0 +1,6 @@
+namespace lab
+
+fn half(x: u64) -> u64 requires x > 5 { x / 2 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${half(std.u64.black_box(3))}\n")?
+}

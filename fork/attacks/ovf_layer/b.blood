@@ -1,0 +1,9 @@
+namespace lab
+
+pub service S { fn f(x: u8) -> u8 }
+pub layer L: S { fn f(x: u8) -> u8 { x + 250 } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { L } {
+        std.sys.Stdio.write_out("${S.f(9)}\n")?
+    }
+}

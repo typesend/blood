@@ -1,0 +1,6 @@
+namespace lab
+
+fn f(x: u8) -> u8 { x + 250 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(9)}\n")?
+}

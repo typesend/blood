@@ -1,0 +1,8 @@
+namespace lab
+
+pub struct M { c: u64 }
+pub fn M.ap(m: M, f: u64 -> u64) -> u64 { f(m.c) * 2 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = M { c: 5 }
+    std.sys.Stdio.write_out("${m.ap { x => x + 1 }}\n")?
+}

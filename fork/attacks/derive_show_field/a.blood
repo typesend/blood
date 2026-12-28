@@ -1,0 +1,7 @@
+namespace lab
+
+@derive(std.Show)
+pub struct M { a: u64 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${M { a: 1 }}\n")?
+}

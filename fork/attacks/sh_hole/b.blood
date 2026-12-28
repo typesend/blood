@@ -1,0 +1,10 @@
+namespace lab
+
+pub struct M { c: u64 }
+impl std.sys.ToShArg for M { fn write_sh_arg(v: Self, mut b: std.sys.ShBuilder) { b.push_str_arg("BBB") } }
+pub fn main() needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.sys.ShError } {
+    let m = M { c: 1 }
+    let cmd = std.sys.ShBuilder"echo $m"?
+    let o = std.sys.Process.run(cmd)?
+    std.sys.Stdio.write_out(o.stdout)?
+}

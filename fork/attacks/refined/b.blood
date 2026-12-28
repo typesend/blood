@@ -1,0 +1,8 @@
+namespace lab
+
+type Pct = u64 where self <= 10
+fn mk(n: u64) -> u64 { let p: Pct = Pct(n)
+    n }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${mk(50)}\n")?
+}

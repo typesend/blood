@@ -1,0 +1,9 @@
+namespace lab
+
+pub struct M { c: u64 }
+pub struct N { c: u64 }
+pub fn M.n(m: M) -> N { N { c: m.c } }
+pub fn N.val(n: N) -> u64 { 2 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${M { c: 1 }.n().val()}\n")?
+}

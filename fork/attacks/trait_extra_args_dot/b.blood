@@ -1,0 +1,9 @@
+namespace lab
+
+pub trait Sc { fn sc(x: Self, k: u64) -> u64 }
+pub struct M { c: u64 }
+impl Sc for M { fn sc(x: Self, k: u64) -> u64 { x.c + k } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = M { c: 5 }
+    std.sys.Stdio.write_out("${m.sc(3)}\n")?
+}

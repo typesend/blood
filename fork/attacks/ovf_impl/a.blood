@@ -1,0 +1,10 @@
+namespace lab
+
+pub trait T { fn f(x: Self) -> u8 }
+@derive(Copy)
+pub struct M { c: u8 }
+impl T for M { @overflow(wrap)
+    fn f(x: Self) -> u8 { x.c + 250 } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${T.f(M { c: 9 })}\n")?
+}

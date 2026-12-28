@@ -1,0 +1,9 @@
+namespace lab
+
+@derive(std.Show, Ord, Eq)
+pub enum E { Aa, Bb }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let e: E = .Aa
+    let f: E = .Bb
+    std.sys.Stdio.write_out("${e < f}\n")?
+}

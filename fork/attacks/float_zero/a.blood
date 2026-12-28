@@ -1,0 +1,6 @@
+namespace lab
+
+const Z: f64 = 0.0
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${Z}\n")?
+}

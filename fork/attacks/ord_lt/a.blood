@@ -1,0 +1,11 @@
+namespace lab
+
+@derive(Eq, Copy)
+pub struct M { c: u64 }
+impl Ord for M { fn cmp(a: Self, b: Self) -> Ordering { a.c.cmp(b.c) }
+    fn unordered(a: Self) -> bool { false } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let a = M { c: 5 }
+    let b = M { c: 6 }
+    std.sys.Stdio.write_out("${a < b}\n")?
+}

@@ -1,0 +1,8 @@
+namespace lab
+
+@derive(std.Show)
+pub enum E { Cc, Bb }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let e: E = .Cc
+    std.sys.Stdio.write_out("${e}\n")?
+}

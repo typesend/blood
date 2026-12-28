@@ -1,0 +1,8 @@
+namespace lab
+
+@derive(std.Name, Copy)
+pub enum E { @std.Name(text: "zz") Aa, Bb }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let e: E = .Aa
+    std.sys.Stdio.write_out("${e.name()}\n")?
+}

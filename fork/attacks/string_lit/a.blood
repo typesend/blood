@@ -1,0 +1,5 @@
+namespace lab
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("a\tb\n")?
+}

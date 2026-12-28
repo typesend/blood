@@ -1,0 +1,7 @@
+namespace lab
+
+@repr(C)
+pub struct M { a: u8, c: u8, b: u64 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${std.mem.size_of<M>()}\n")?
+}

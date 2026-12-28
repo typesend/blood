@@ -1,0 +1,11 @@
+namespace lab
+
+pub trait Sh { fn sh(x: Self) -> u64 }
+pub trait Inner { fn inner(x: Self) -> u64 }
+pub struct M { c: u64 }
+pub struct W<T> { v: T }
+impl<T: Inner> Sh for W<T> { fn sh(x: Self) -> u64 { Inner.inner(x.v) } }
+impl Inner for M { fn inner(x: Self) -> u64 { 4 } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${Sh.sh(W { v: M { c: 1 } })}\n")?
+}

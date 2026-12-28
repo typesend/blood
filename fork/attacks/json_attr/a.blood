@@ -1,0 +1,7 @@
+namespace lab
+
+@derive(std.Json)
+pub struct M { a: u64 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${std.json.encode(M { a: 1 })}\n")?
+}

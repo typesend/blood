@@ -1,0 +1,6 @@
+namespace lab
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    dbg(2u64 + 1)
+    std.sys.Stdio.write_out("x\n")?
+}

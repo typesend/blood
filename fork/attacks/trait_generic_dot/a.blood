@@ -1,0 +1,10 @@
+namespace lab
+
+pub trait Sh { fn sh(x: Self) -> u64 }
+pub struct M { c: u64 }
+impl Sh for M { fn sh(x: Self) -> u64 { x.c * 3 } }
+fn go<T: Sh>(x: T) -> u64 { x.sh() }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = M { c: 5 }
+    std.sys.Stdio.write_out("${go(m)}\n")?
+}

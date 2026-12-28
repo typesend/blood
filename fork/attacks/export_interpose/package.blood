@@ -1,0 +1,1 @@
+Package { name: "lab", entry: "lab.main", ffi: Ffi { symbols: ["rand"] } }

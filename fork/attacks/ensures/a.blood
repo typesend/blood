@@ -1,0 +1,6 @@
+namespace lab
+
+fn half(x: u64) -> u64 ensures { r => r < 10 } { x / 2 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${half(8)}\n")?
+}

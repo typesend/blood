@@ -1,0 +1,6 @@
+namespace lab
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = "  a  "
+    std.sys.Stdio.write_out("[${s.clone()}]\n")?
+}

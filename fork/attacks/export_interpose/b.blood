@@ -1,0 +1,7 @@
+namespace lab
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("hello\n")?
+}
+
+@export("rand") pub fn w() -> i32 { 4 }

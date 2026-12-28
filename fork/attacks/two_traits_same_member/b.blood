@@ -1,0 +1,13 @@
+namespace lab
+
+pub trait Ta { fn sh(x: Self) -> u64 }
+pub trait Tb { fn sh(x: Self) -> u64 }
+pub struct M { c: u64 }
+pub struct N { c: u64 }
+impl Ta for M { fn sh(x: Self) -> u64 { 3 } }
+impl Tb for N { fn sh(x: Self) -> u64 { 2 } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = M { c: 5 }
+    let n = N { c: 5 }
+    std.sys.Stdio.write_out("${m.sh()} ${n.sh()}\n")?
+}

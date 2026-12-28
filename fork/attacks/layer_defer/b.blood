@@ -1,0 +1,15 @@
+namespace lab
+
+pub service S { fn f() -> u64 }
+pub fn say(k: u64) { dbg(k)
+    () }
+pub fn say_more(k: u64) { dbg(k + 1)
+    () }
+pub layer L: S { let k: u64 = 3
+    defer say_more(k)
+    fn f() -> u64 { k } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { L } {
+        std.sys.Stdio.write_out("${S.f()}\n")?
+    }
+}

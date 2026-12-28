@@ -1,0 +1,6 @@
+namespace lab
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let c: u32 = 'b'
+    std.sys.Stdio.write_out("$c\n")?
+}

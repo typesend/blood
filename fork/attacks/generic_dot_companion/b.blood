@@ -1,0 +1,7 @@
+namespace lab
+
+pub struct W<T> { v: T }
+pub fn W.get<T: std.Copy>(w: W<T>) -> u64 { 2 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${W { v: 3u64 }.get()}\n")?
+}

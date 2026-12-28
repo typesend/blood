@@ -1,0 +1,10 @@
+namespace lab
+
+pub struct P { c: u64 }
+pub struct Q { c: u64 }
+pub trait Sh { fn sh(x: Self) -> u64 }
+impl Sh for P { fn sh(x: Self) -> u64 { 1 } }
+impl Sh for Q { fn sh(x: Self) -> u64 { 2 } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${Sh.sh(P { c: 1 })} ${Sh.sh(Q { c: 1 })}\n")?
+}

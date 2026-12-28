@@ -1,0 +1,7 @@
+namespace lab
+
+pub service Greet default Greet.Live { fn hi() -> u64 }
+pub layer Greet.Live: Greet { fn hi() -> u64 { 1 } }
+pub fn main() needs { std.sys.Stdio, Greet } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${Greet.hi()}\n")?
+}
