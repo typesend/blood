@@ -342,3 +342,40 @@ test "a run reading a team's directory runs what changed and leaves every file a
         assert cv_listing("$dir/shared")? == before
     }
 }
+
+/// `blood test` of the workspace at `dir`, which takes its `std` from there and skips its tests.
+priv fn cv_run_workspace(dir: str) -> K2Receipt needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
+    blood.emit.EmitFault, blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal
+} {
+    let disk = blood.drive_core.system_disk()
+    let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(77), "")?
+    let req = TestRequest {}
+    let lib = QueryStd {}
+    let prof = blood.drive_core.RunProfile.off()
+    k2_test_checkout(mut disk, kv_inv(dir, req, false), req, dir, dir, mut lib, id, mut prof)?
+}
+
+test "a test that has no cone runs each time, and the rest are still shared" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-verdict-gap")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = blood.drive_core.env_text(SHARED_VERDICTS_ENV)
+        defer { blood.drive_core.host_set_knob("SHARED_VERDICTS", saved) }
+        blood.drive_core.host_set_knob("SHARED_VERDICTS", "$dir/shared")
+        // Quoting needs the real `std`, and a quoted definition has no cone.
+        for side in ["one", "two"] {
+            std.sys.Fs.make_dir_all("$dir/$side/app")?
+            let copied = std.sys.Process.run_status(std.sys.argv_command(["cp", "-R", "std", "$dir/$side/std"]))?
+            assert copied.status is .Code(0)
+            std.sys.Fs.write("$dir/$side/workspace.blood", std.bytes.of_str("Workspace { members: [\"std\", \"app\"] }\n"))?
+            std.sys.Fs.write("$dir/$side/app/package.blood", std.bytes.of_str("Package { name: \"app\" }\n"))?
+            std.sys.Fs.write("$dir/$side/app/lib.blood", std.bytes.of_str("namespace app;\nfn yes() -> u64 { 1 }\nfn see(s: std.meta.Schema) { let b = std.meta.builder(s); let _ = quote { yes() } }\nfn quoted() -> u64 {\n    see(std.meta.Schema { target: std.meta.Def { id: 0 }, trait_def: std.meta.Def { id: 1 }, defs: [], types: [], implemented: [], uses: [], layouts: [] })\n    yes()\n}\ntest \"quoting\" { assert quoted() == 1u64 }\ntest \"plain\" { assert yes() == 1u64 }\n"))?
+        }
+        let first = cv_run_workspace("$dir/one")?
+        assert first.choices.len() == 2
+        for c in first.choices { assert !c.cached }
+        let second = cv_run_workspace("$dir/two")?
+        assert kv_cached(second, "app.plain")
+        assert !kv_cached(second, "app.quoting")
+    }
+}

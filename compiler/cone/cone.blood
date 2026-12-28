@@ -299,8 +299,13 @@ priv fn Graph.read_unit(mut g: Graph, prog: blood.query.ClosedBundle, ix: Index,
     bind.Pack.pack(lu.unit.types, mut out.items)
     for r in 0..lu.refs.len() {
         let .Some(h) = lu.refs[r] else { out.push(0); continue }
-        // A quoted definition is data about code (compile-time only), not a call into it.
-        if lu.unit.refs[r] is .QuoteDef { out.push(1); put_hash(mut out, h); continue }
+        // A quoted definition is data about code, not a call into it. One the store follows is
+        // named by the store's id, which counts what else the checkout holds: it cannot say which
+        // definition is meant, and the program holds nothing that can.
+        if lu.unit.refs[r] is .QuoteDef {
+            if blood.slot_lineage_words(h) is .Some { fail Gap { reason: "a function quotes a definition that the program names only by the store's id for it" } }
+            out.push(1); put_hash(mut out, h); continue
+        }
         if h.eq(lu.id) { out.push(2); continue }
         // A function's result type is made from its own return type and failures, so it is the
         // function that decides it. No table holds these types; the emitter builds each one.
