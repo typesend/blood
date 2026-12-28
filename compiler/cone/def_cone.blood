@@ -1,12 +1,14 @@
-/// Definition hashes (`def1:`): the hash of a definition as the checker leaves it, together
+/// Definition hashes (`def1:`): the hash of a definition as it was written and checked, together
 /// with every definition it names. It says what someone wrote, so the compiler image, the target,
-/// the runtime the compiler adds and the C a package links are not mixed into it.
+/// the runtime the compiler adds and the C a package links are not mixed into it. So a function
+/// that only C calls back is in its own hash and not in the hash of the function that calls the C.
 ///
 /// It needs no final code, so it covers what `run1:` cannot name: a generic function, one whose
-/// caller supplies a layer, and an impl. A definition has after checking its stored form and its
-/// checked graphs, where every callee, implementation, constant and type is a slot. A requirement
-/// the caller fills stays in the bytes as what it is: a trait bound and the operation called
-/// through it, or a service the body needs.
+/// caller supplies a layer, and an impl. What is hashed of a definition is its stored form, for a
+/// `@derive` the form its deriver wrote, and a table of what each name in it settled on: a callee,
+/// an implementation, a constant, a type. A requirement the caller fills stays in the form as what
+/// it is: a trait bound and the operation called through it, or a service the body needs. The
+/// checked graphs are not hashed, since the checker makes them from all of this.
 ///
 /// The bytes are this compiler's own form of a definition, so a release that stores or checks code
 /// another way moves the hash. Types, traits, services and constants carry an identity made from
@@ -15,6 +17,9 @@
 /// It follows everything a definition names, whether or not the code that runs would reach it, so
 /// it can move when behavior does not.
 namespace blood.cone;
+
+/// The first byte of every node: the version of what a node holds.
+pub const DEF_VERSION: u8 = 1
 
 /// Printed before the hex digest. A `def1:` and a `run1:` value never compare.
 pub const DEF_PREFIX: str = "def1:"
@@ -34,7 +39,10 @@ pub fn def_hashes(nodes: Vec<DefNode>) -> Vec<Result<blood.Hash, u64>> fails { G
         g.local.push(seal(out))
         for to in nodes[n].refs { g.to.push(to) }
         g.mid.push(g.to.len())
-        for to in nodes[n].loose { g.to.push(to) }
+        // A set: how many times the checker came to a definition is its own affair.
+        let held = Set.new<u64>()
+        for to in nodes[n].refs { let _ = held.insert(to) }
+        for to in nodes[n].loose { if held.insert(to) { g.to.push(to) } }
         g.at.push(g.to.len())
     }
     for to in g.to { if to >= nodes.len() { fail Gap { reason: "a definition names one that was not read" } } }
@@ -71,34 +79,3 @@ priv fn def_blocked(nodes: Vec<DefNode>) -> Vec<Option<u64>> {
 
 /// `def1:<64 hex digits>`.
 pub fn def_text(h: blood.Hash) -> str { "$DEF_PREFIX${h.hex()}" }
-
-/// `g` without what only diagnostics and debuggers read, its identity and every source position,
-/// and without the store's number for the definition itself, which starts `self_mark`.
-pub fn bare_cfg(move g: blood.cfg.Cfg, self_mark: str) -> blood.cfg.Cfg {
-    g.header.hash = blood.zero_hash()
-    let ops = blood.Column.take_rows(mut g.ops)
-    for op in mut ops {
-        if op is .Pure { dst, scalar: .Text { value }, args, traps } && value.starts_with(self_mark) {
-            let site: str = "#${value[self_mark.len()..value.len()]}"
-            op = blood.cfg.Op.Pure { dst, scalar: .Text { value: site }, args: args.clone(), traps }
-        }
-    }
-    g.ops = blood.Column.from_rows(move ops)
-    let locals = blood.Column.take_rows(mut g.locals)
-    for l in mut locals { l.pres_local = .None }
-    g.locals = blood.Column.from_rows(move locals)
-    let blocks = blood.Column.take_rows(mut g.blocks)
-    for b in mut blocks { b.term_span = .None }
-    g.blocks = blood.Column.from_rows(move blocks)
-    let _ = blood.Column.take_rows(mut g.spans)
-    for call in mut g.spliced_calls { call.span = .None }
-    let closures = blood.Column.take_rows(mut g.closures)
-    g.closures = blood.Column.from_rows(bare_closures(move closures, self_mark))
-    g.capture_facts = bare_closures(std.mem.take(mut g.capture_facts), self_mark)
-    g
-}
-
-priv fn bare_closures(move xs: Vec<blood.cfg.CfgClosure>, self_mark: str) -> Vec<blood.cfg.CfgClosure> {
-    for x in mut xs { x.body = bare_cfg(x.body.clone(), self_mark) }
-    xs
-}

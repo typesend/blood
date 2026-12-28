@@ -20,23 +20,55 @@ priv struct ConeDefRead {
 priv fn cone_def_products(ids: [blood_core.DefId]) -> Vec<blood_core.Product> {
     let out: Vec<blood_core.Product> = []
     for id in ids {
+        out.push(blood.query.member_product(id, .Expand))
         out.push(blood.query.member_product(id, .Check))
         out.push(blood.query.member_product(id, .Contract))
     }
     out
 }
 
-/// What `id` is on its own: its stored form and checked graphs, and what they name.
+/// The form `member` is checked from: its own, or for a `@derive` the one its deriver wrote. A
+/// deriver reads what no stored form of its input holds, such as doc comments, so only what it
+/// wrote says what the code does. `None` when that cannot be read.
+priv fn cone_def_form(mut cs: blood.query.QuerySession, id: blood_core.DefId, move member: blood.query.MemberInput) -> Option<blood.query.MemberInput> needs { std.sys.Fs } {
+    if blood.query.member_companion_stub(member) is .Some((_, primary, index)) {
+        let .Some(content) = query_generated_content(mut cs, primary, .Some(index)) else { return .None }
+        return query_decode_form_opt(member.name.clone(), content)
+    }
+    if !(member.sidecar.owner is blood.query.ImplOwnership.Marker) || blood.query.attached_target(member) is .None { return .Some(member) }
+    if query_output_opt(mut cs, blood.query.member_product(id, .Expand), blood_core.Facet.Generated) is .Some(raw) {
+        let content = blood.query.decode_answer<blood_core.DefContent>(raw.view_of()) ?? return .None
+        let parts = blood.query.decode_generated_contents(content) ?? return .None
+        for row in move parts {
+            let (at, part) = move row
+            if at is .None { return query_decode_form_opt(member.name.clone(), part) }
+        }
+        // All its deriver wrote is definitions of their own, such as `SoA`'s, followed where named.
+        return .Some(member)
+    }
+    // A trait such as `Copy` has no deriver: there is nothing to write.
+    let .Some(tr) = blood.query.member_attached_derive_trait(member) else { return .None }
+    let .Some(row) = query_contract_row_opt(mut cs, tr) else { return .None }
+    if blood.structural_trait_sig(row.sig) { .Some(member) } else { .None }
+}
+
+/// What `id` is on its own, and what it names: its stored form (for a `@derive`, the form the
+/// deriver wrote) and what each name in it settled on.
 ///
-/// A slot is the form's and the graphs' way to name a definition. The checker's table says what
-/// each one settled on. The stored form's own targets are followed too, so that a name the check
-/// did not keep is still in the hash.
+/// The checked graphs are left out. The checker makes them from the form, what the names settled
+/// on and the definitions named, all of which are here, so they say no more about behavior. They do
+/// move when a method with a used name is added somewhere and no compiled code changes.
+///
+/// `DEF_VERSION` numbers this encoding. The form itself is in the compiler's canonical codec.
 priv fn cone_def_read(mut cs: blood.query.QuerySession, id: blood_core.DefId) -> ConeDefRead needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    let Option.Some(input) = cs.member_at(id)? else { return ConeDefRead { refused: "it names a definition the store does not hold" } }
-    let label = cone_label(input.name)
-    // A quote writes the store's number for the definition that holds it into its graph.
-    let self_mark = "${blood.slot_lineage_handle(id.hi, id.lo).hex()}#"
+    let Option.Some(member) = cs.member_at(id)? else { return ConeDefRead { refused: "it names a definition the store does not hold" } }
+    let label = cone_label(member.name)
+    let .Some(input) = cone_def_form(mut cs, id, member) else { return ConeDefRead { label: label.clone(), refused: "`$label` is derived and what its deriver wrote cannot be read" } }
     let out = ConeDefRead { label: label.clone() }
+    out.own.push(blood.cone.DEF_VERSION)
+    // Who may see it and how far it is trusted decide what the checker accepts in it.
+    out.own.push(blood.realm_byte(input.trust))
+    out.own.push(if input.visibility is .Private { 1 } else { 0 })
     bind.Pack.pack(input.form.canon, mut out.own.items)
     bind.Pack.pack(input.form.init_orders, mut out.own.items)
     bind.Pack.pack(input.form.open, mut out.own.items)
@@ -46,57 +78,51 @@ priv fn cone_def_read(mut cs: blood.query.QuerySession, id: blood_core.DefId) ->
     let core = blood.query.decode_answer<blood.query.CheckCore>(raw.view_of())
         ?? return ConeDefRead { label: label.clone(), refused: "`$label` has a damaged checked form" }
     let settled: Vec<Option<blood.ingest.Lineage>> = []
+    // How many of the table's last entries are ones the checker took from the program around it.
+    let taken = 0u64
+    // The implementations it chose to meet bounds are not asked for: one whose code can run has a
+    // place in this table or in a definition named from it.
     match core.types {
-        .Header { witness_impls, .. } => {
-            out.own.push(0)
-            for lin in witness_impls { out.loose.push(blood.query.as_id(lin)) }
-        }
-        .Checked { cfg, ops, step_cfg, body_kind, impl_written_ops, closing, slot_lineages, witness_impls, .. } => {
-            out.own.push(1)
-            bind.Pack.pack(blood.cone.bare_cfg(cfg.clone(), self_mark), mut out.own.items)
-            bind.Pack.pack(ops.len(), mut out.own.items)
-            for g in ops { bind.Pack.pack(blood.cone.bare_cfg(g.clone(), self_mark), mut out.own.items) }
-            match step_cfg {
-                .None => out.own.push(0)
-                .Some(g) => { out.own.push(1); bind.Pack.pack(blood.cone.bare_cfg(g.clone(), self_mark), mut out.own.items) }
-            }
-            bind.Pack.pack(body_kind, mut out.own.items)
-            bind.Pack.pack(impl_written_ops, mut out.own.items)
-            bind.Pack.pack(closing, mut out.own.items)
+        .Header { .. } => ()
+        .Checked { slot_lineages, closing, .. } => {
             settled = slot_lineages.clone()
-            for lin in witness_impls { out.loose.push(blood.query.as_id(lin)) }
+            taken = closing.len()
         }
     }
-    bind.Pack.pack(settled.len(), mut out.own.items)
-    for i in 0..settled.len() {
-        match settled[i] {
-            .Some(lin) => { out.own.push(1); out.refs.push(blood.query.as_id(lin)) }
-            .None => {
-                if i >= input.targets.len() { return ConeDefRead { label: label.clone(), refused: "`$label` names a definition that has no lineage to follow" } }
-                out.own.push(0)
-            }
-        }
-    }
+    if taken > settled.len() { return ConeDefRead { label: label.clone(), refused: "`$label` has a damaged checked form" } }
+    let own = settled.len() - taken
+    // The names the source wrote, each in its place.
     bind.Pack.pack(input.targets.len(), mut out.own.items)
     for i in 0..input.targets.len() {
+        let chosen: Option<blood.ingest.Lineage> = if i < settled.len() { settled[i] } else { .None }
         // A slot with no use is a method a dot call might have chosen and did not.
-        if i < input.form.slots.len() && input.form.slots[i].pack_bits() == 0 { out.own.push(0); continue }
-        match input.targets[i] {
-            .Follow { lineage } => { out.own.push(1); out.refs.push(blood.query.as_id(lineage)) }
-            .Pinned { .. } => {
-                if !(i < settled.len() && settled[i] is .Some(_)) { return ConeDefRead { label: label.clone(), refused: "`$label` names a definition by its hash alone" } }
-                out.own.push(2)
+        let used = i >= input.form.slots.len() || input.form.slots[i].pack_bits() != 0
+        if chosen is .Some(lin) {
+            out.own.push(1)
+            out.refs.push(blood.query.as_id(lin))
+        } else if !used {
+            out.own.push(0)
+        } else {
+            match input.targets[i] {
+                .Follow { lineage } => { out.own.push(2); out.refs.push(blood.query.as_id(lineage)) }
+                .Pinned { .. } => return ConeDefRead { label: label.clone(), refused: "`$label` names a definition by its hash alone" }
             }
         }
     }
-    let Option.Some(row) = cs.contract_row(id)? else { return ConeDefRead { label: label.clone(), refused: "`$label` has no signature" } }
-    bind.Pack.pack(row.edges.len(), mut out.own.items)
-    for edge in row.edges {
-        match edge {
-            .Some(lin) => { out.own.push(1); out.refs.push(blood.query.as_id(lin)) }
-            .None => out.own.push(0)
-        }
+    // The names the checker added, such as the method a dot call settled on, in the order it came
+    // to them. Two methods that swap bodies swap places here.
+    let added = if own > input.targets.len() { own - input.targets.len() } else { 0 }
+    bind.Pack.pack(added, mut out.own.items)
+    for i in input.targets.len()..input.targets.len() + added {
+        if settled[i] is .Some(lin) { out.own.push(1); out.refs.push(blood.query.as_id(lin)) }
+        else { out.own.push(0) }
     }
+    // Those it took from the program around are numbered by the store, so they are a set.
+    for i in input.targets.len() + added..settled.len() {
+        if settled[i] is .Some(lin) { out.loose.push(blood.query.as_id(lin)) }
+    }
+    let Option.Some(row) = cs.contract_row(id)? else { return ConeDefRead { label: label.clone(), refused: "`$label` has no signature" } }
+    for edge in row.edges { if edge is .Some(lin) { out.loose.push(blood.query.as_id(lin)) } }
     out
 }
 

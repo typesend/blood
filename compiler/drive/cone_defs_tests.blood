@@ -78,6 +78,22 @@ test "what a generic body resolves, and what it leaves to its caller, are in its
     }
 }
 
+test "a definition hash keeps what each name settled on in its place" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "defn-places")?
+        defer { std.os.remove_all(dir) ?? () }
+        let body = "pub struct M { c: u64 }\npub fn f<T>(t: T, m: M) -> u64 { m.a() * 10 + m.b() }\n"
+        assert defs_moved(dir,
+            "${body}pub fn M.a(m: M) -> u64 { 1 }\npub fn M.b(m: M) -> u64 { 2 }\n",
+            "${body}pub fn M.a(m: M) -> u64 { 2 }\npub fn M.b(m: M) -> u64 { 1 }\n")?
+        // A call through the trait stays with the trait's implementation, whatever else is named so.
+        let through = "pub trait Greet { fn hi(x: Self) -> u64 }\npub struct M { c: u64 }\nimpl Greet for M { fn hi(x: Self) -> u64 { 1 } }\npub fn f<T>(t: T, m: M) -> u64 { Greet.hi(m) }\n"
+        let before = defs_of(dir, through)?
+        assert before.starts_with(blood.cone.DEF_PREFIX)
+        assert defs_of(dir, "${through}pub fn M.hi(m: M) -> u64 { 2 }\n")? == before
+    }
+}
+
 test "a function whose caller supplies a layer has a definition hash" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "defn-open")?
