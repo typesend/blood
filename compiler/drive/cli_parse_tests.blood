@@ -1356,6 +1356,7 @@ priv fn is_query_routed_verb(verb: str) -> bool {
 
 priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
     if verb == "load" { return ["load", flag.clone(), "."] }
+    if verb == "cone" && flag == "--binary" { return ["cone", "--binary", "app"] }
     if verb == "lint" {
         if flag == "--dry-run" { return ["lint", "--fix", "--dry-run"] }
         if flag == "--entry" { return ["lint", "--dead", "--entry", "app.main"] }

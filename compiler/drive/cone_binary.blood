@@ -1,0 +1,171 @@
+/// `blood cone --binary FILE [NAME]`: the cone a binary says it has, and whether NAME here has it.
+///
+/// The file is read, never run, and nothing in it is trusted: its record is a claim anyone could
+/// have written. So a match is reported as a claim, and every file that doesn't make exactly one
+/// intact claim is refused.
+namespace blood.drive;
+
+/// Larger files are refused before they are read.
+priv const CONE_BINARY_LIMIT: u64 = 1u64 << 30
+
+priv const CONE_BINARY_CLAIM: str = "A record is a claim, not proof: anyone can write any hash into a file."
+
+@derive(std.Json)
+priv struct ConeClaimReport {
+    schema_version: u64 = 1
+    ok: bool
+    /// `record` when only printing, else `match`, `differs` or `unknown`.
+    result: str
+    claim: blood.cone.Record
+    here: str
+    note: str
+}
+
+/// The one intact record in the program at `path`, or why there is none to read.
+priv fn cone_binary_record(mut disk: blood.drive_core.Disk, path: str) -> Result<blood.cone.Record, (str, str)> needs { std.sys.Fs } {
+    let meta: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind) } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { return .Err(("not_found", "no file at $path")) } else { .None }
+    }
+    let .Some(kind) = meta else { return .Err(("unreadable", "cannot read $path")) }
+    if !(kind is .File) { return .Err(("not_a_file", "$path is not a regular file")) }
+    let bytes: Vec<u8> = try {
+        match blood.drive_core.disk_read_bounded(mut disk, path, CONE_BINARY_LIMIT)? {
+            .Ok { bytes } => move bytes
+            .TooBig { size } => return .Err(("too_big", "$path is $size bytes; the largest binary read is $CONE_BINARY_LIMIT"))
+        }
+    } catch {
+        std.NotFound {} => return .Err(("not_found", "no file at $path"))
+        blood.drive_core.IoFailed { code, .. } => return .Err(("unreadable", blood.drive_core.io_code_text(path, code)))
+    }
+    match blood.cone.file_shape(bytes.view_of()) {
+        .NotAProgram => return .Err(("not_a_program", "$path is not a program: it does not start like a Mach-O, ELF, PE or WebAssembly file"))
+        .Cut => return .Err(("cut_short", "$path is cut short or damaged: its own headers name bytes it does not hold"))
+        .Universal => return .Err(("universal_binary", "$path is a universal (multi-architecture) Mach-O, and those are not read. Take one architecture out with `lipo -thin ARCH ${cone_shell_word(path)} -output FILE` and check that; `lipo -archs` lists them"))
+        .Program => ()
+    }
+    match blood.cone.record_find(bytes.view_of()) {
+        .Found { record } => .Ok(move record)
+        .Missing => .Err(("no_record", "$path has no cone record. A release build of a program by this compiler carries one; a --dev build, a library and other compilers' builds do not"))
+        .Damaged => .Err(("damaged_record", "$path holds a damaged cone record, so it claims nothing"))
+        .Newer { version } => .Err(("newer_record", "$path holds a cone record of version $version, which is newer than this compiler reads. Use the compiler that built it, or a newer one"))
+        .Several => .Err(("several_records", "$path holds more than one cone record, so it makes no single claim"))
+    }
+}
+
+priv fn cone_short(id: str) -> str { if id.len() > 16 { id[0u64..16u64].clone() } else { id.clone() } }
+
+priv fn cone_claim_lines(c: blood.cone.Record) -> str {
+    let cone = if c.cone == "" { "none: ${c.why}" } else { c.cone.clone() }
+    let id = if c.compiler_id == "" { "identity not recorded" } else { cone_short(c.compiler_id) }
+    let code = if c.code == "" { "" } else { "  code         ${c.code}\n" }
+    "  cone         $cone\n$code  entry        ${c.entry}\n  compiler     blood ${c.compiler} ($id)\n  target       ${c.target}\n  build        ${c.build}\n  C compiler   ${c.cc}\n"
+}
+
+/// Whether `s` holds nothing a shell reads as more than text. A record is anyone's text, so only
+/// such words of it go into a command we suggest.
+priv fn cone_plain(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b | 32u8) >= 97u8 && (b | 32u8) <= 122u8
+        let digit = b >= 48u8 && b <= 57u8
+        if !letter && !digit && b != 95u8 && b != 46u8 && b != 47u8 && b != 45u8 { return false }
+    }
+    s != ""
+}
+
+priv fn cone_shell_word(s: str) -> str {
+    if cone_plain(s) && !s.starts_with("-") { s.clone() } else { "'${s.replace("'", "'\\''")}'" }
+}
+
+/// The command that builds `name` as the record describes, under the file's own name, or `None`
+/// when the record's flags are not ones to paste.
+priv fn cone_rebuild(claim: blood.cone.Record, name: str, path: str) -> Option<str> {
+    let parts = path.split("/")
+    let out = cone_shell_word("rebuilt/${parts[parts.len() - 1]}")
+    let flags = ""
+    for word in claim.build.split(" ") {
+        if word == "" || word == "--release" { continue }
+        if !cone_plain(word) { return .None }
+        flags.push(" $word")
+    }
+    if claim.target != blood.drive_core.host_target_triple() {
+        if !cone_plain(claim.target) { return .None }
+        flags.push(" --target ${claim.target}")
+    }
+    .Some("blood build $name -o $out${flags.replace(" --pgo use", " --pgo use=PROFILE")} && shasum -a 256 $out ${cone_shell_word(path)}")
+}
+
+priv fn cone_claim_render(report: ConeClaimReport, text: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let code: u8 = if report.ok { 0 } else { 1 }
+    if fmt is .Json { return blood.diag.Rendered.json(report, code) }
+    blood.diag.Rendered { text: text.clone(), code }
+}
+
+/// What to say when `rows` are the cones of the name asked about and `claim` is what the binary
+/// at `path` says. `compiler_id` is this compiler's.
+priv fn cone_claim_verdict(claim: blood.cone.Record, rows: [ConeRow], skipped: [ConeSkip], path: str, compiler_id: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if rows.len != 1 {
+        let why = if rows.len > 1 { "that name is ${rows.len} definitions; name the entry point alone, as the record does: `${claim.entry}`" }
+            else if skipped.len > 0 { "`${skipped[0].name}` has no cone here: ${skipped[0].reason}" }
+            else { "that names no function" }
+        return cone_error("not_one_entry", why, fmt)
+    }
+    let here = rows[0].cone.clone()
+    let same_compiler = claim.compiler_id == compiler_id
+    let other = if claim.compiler_id == "" { "The record does not say which compiler built it, as a build of a compiler does not." }
+        else { "The record names another compiler (blood ${claim.compiler}, ${cone_short(claim.compiler_id)}); this one is ${cone_short(compiler_id)}." }
+    let lines = "  binary claims  ${claim.cone}\n  `${rows[0].name}`  $here\n"
+    if here == claim.cone {
+        let how = match cone_rebuild(claim, rows[0].name, path) {
+            .Some(command) => "To prove it, rebuild here and compare the bytes:\n  $command"
+            .None => "To prove it, rebuild here with the build flags the record names and compare the bytes."
+        }
+        let note = if same_compiler { "$how\nThe bytes also depend on the C compiler, linker and SDK, and on the output file's name." }
+            else if claim.compiler_id == "" { "$other $how" }
+            else { "$other A rebuild here is not expected to give the same bytes; to prove the claim, rebuild with that compiler." }
+        let text = "match: $path claims to be the code that `${rows[0].name}` is here\n$lines$CONE_BINARY_CLAIM\n$note\n"
+        return cone_claim_render(ConeClaimReport { ok: true, result: "match", claim: claim.clone(), here, note: "$CONE_BINARY_CLAIM $note" }, text, fmt)
+    }
+    if !same_compiler {
+        let note = "$other Two compilers can give one source different cones, so this says nothing about the source. Check with the compiler that built the binary."
+        let text = "unknown: this compiler cannot judge what built $path\n$lines$note\n"
+        return cone_claim_render(ConeClaimReport { ok: false, result: "unknown", claim: claim.clone(), here, note }, text, fmt)
+    }
+    let entry = if rows[0].name == claim.entry { "" } else { " The record names `${claim.entry}`." }
+    let note = if rows[0].code == claim.code { "The code `${rows[0].name}` reaches is the same here. Only what is linked beside it differs: the runtime, the C it links, or a function it exports for C to call.$entry" }
+        else { "The same compiler gives `${rows[0].name}` another cone, so this is not the code the binary claims.$entry" }
+    let text = "differs: $path does not claim the code that `${rows[0].name}` is here\n$lines$note\n"
+    cone_claim_render(ConeClaimReport { ok: false, result: "differs", claim: claim.clone(), here, note }, text, fmt)
+}
+
+/// Print the record of `req.binary`. It needs no checkout.
+fn cone_binary_show(req: ConeRequest, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+    let disk = blood.drive_core.system_disk()
+    let claim = match provide { std.sys.SystemFs } { cone_binary_record(mut disk, req.binary) } {
+        .Ok(value) => value
+        .Err((kind, message)) => return cone_error(kind, message, fmt)
+    }
+    let entry = if cone_plain(claim.entry) && !claim.entry.starts_with("-") { claim.entry.clone() } else { "NAME" }
+    let next = if claim.cone == "" { "" }
+        else { "Check it against source, in its checkout: blood cone --binary ${cone_shell_word(req.binary)} $entry\n" }
+    let text = "${req.binary} says:\n${cone_claim_lines(claim)}$CONE_BINARY_CLAIM\n$next"
+    cone_claim_render(ConeClaimReport { ok: true, result: "record", claim: claim.clone(), here: "", note: CONE_BINARY_CLAIM.clone() }, text, fmt)
+}
+
+/// Check the record of `req.binary` against the one name given.
+fn dispatch_cone_binary(inv: CliInvocation, req: ConeRequest, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
+    let fmt = inv.format
+    if req.targets.len() > 1 { return cone_error("not_one_entry", "--binary checks one entry point; got ${req.targets.len()}", fmt) }
+    let disk = blood.drive_core.system_disk()
+    let claim = match provide { std.sys.SystemFs } { cone_binary_record(mut disk, req.binary) } {
+        .Ok(value) => value
+        .Err((kind, message)) => return cone_error(kind, message, fmt)
+    }
+    if claim.cone == "" { return cone_error("no_cone", "${req.binary} carries no cone, so there is nothing to check: ${claim.why}", fmt) }
+    // A cone depends on the target, so compute it for the one the binary was built for.
+    let target = if claim.target == blood.drive_core.host_target_triple() { "" } else { claim.target.clone() }
+    if target != "" && qv2_unknown_target_refusal(target) is .Some(why) { return cone_error("unknown_target", why, fmt) }
+    let checking = ConeRequest { targets: req.targets.clone(), binary: req.binary.clone(), target, claim: .Some(claim.clone()) }
+    let again = CliInvocation { cmd: .Cone { req: checking.clone() }, ..inv.clone() }
+    dispatch_cone(again, checking, identity, mut prof)
+}

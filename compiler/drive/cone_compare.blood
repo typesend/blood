@@ -21,6 +21,9 @@ priv struct ConeSide {
     priv broken: bool = false
     /// It checked, and then could not be compiled.
     priv late: bool = false
+    /// The binary being checked and what its record claims, for `--binary` alone.
+    priv claim: Option<blood.cone.Record> = .None
+    priv binary: str = ""
     priv functions: Vec<blood.cone.Function> = []
     /// Which targets named nothing here, by position.
     priv missing: Set<u64> = Set.new()

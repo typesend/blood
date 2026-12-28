@@ -1,0 +1,162 @@
+/// The record a build puts in its binary, and `blood cone --binary` reading it back.
+namespace blood.drive;
+
+priv fn cb_app(root: str, src: str) needs { std.sys.Fs } {
+    b2b_put(root, "package.blood", "Package { name: \"app\" }\n")
+    b2b_put(root, "lib.blood", "namespace app\n$src")
+}
+
+priv fn cb_build(root: str, db: str, out: str, dev: bool, mut lib: QueryStd, id: blood.emit.BinaryIdentity) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let built = tgt_run_with_std(tgt_inv(db, .Build { entry: "app.main", out: out.clone(), dev }), root, mut lib, id)?
+    std.r#test.assert_msg(built.code == 0, "${built.text}")
+}
+
+/// `blood cone --binary path app.main` in the checkout at `root`, after reading `path`.
+priv fn cb_check(root: str, db: str, path: str) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault } {
+    let disk = blood.drive_core.system_disk()
+    let claim = match cone_binary_record(mut disk, path) {
+        .Ok(value) => value
+        .Err((kind, message)) => return cone_error(kind, message, .Compact)
+    }
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    let lib = QueryStd {}
+    let id = blood.emit.resolve_binary_identity_cached(.ReadOnly)?
+    let req = ConeRequest { targets: ["app.main"], binary: path.clone(), claim: .Some(claim) }
+    exec_cone(b2b_inv(db, .Cone { req: req.clone() }), root, mut lib, id, req, mut prof)?
+}
+
+priv fn cb_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+@timeout(secs: 240)
+test "a release build carries its cone, the same from any folder, and source is checked against it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "cone-binary")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+        let src = "priv fn twice(n: u64) -> u64 { n * 2 }\npub fn main() -> u8 { twice(21).to_u8() }\n"
+        let one = "$dir/one/app"
+        let two = "$dir/somewhere/else/app"
+        let (lib, id, mounted) = drive_stage_std(one)?
+        cb_app(one, src)
+        cb_app(two, src)
+        if !mounted {
+            drive_copy_std(two)?
+            for root in [one.clone(), two.clone()] { b2b_put(root, "workspace.blood", "Workspace { members: [\".\", \"std\"] }") }
+        }
+        cb_build(one, "$dir/db-one", "$dir/out-one/app", false, mut lib, id)?
+        cb_build(two, "$dir/db-two", "$dir/out-two/app", false, mut lib, id)?
+        let first = cb_read("$dir/out-one/app")?
+        let second = cb_read("$dir/out-two/app")?
+        assert first.len() == second.len()
+        for i in 0..first.len() { std.r#test.assert_msg(first[i] == second[i], "builds differ at byte $i") }
+        let .Found { record } = blood.cone.record_find(first.view_of()) else { std.r#test.assert_msg(false, "no record"); return }
+        assert record.entry == "app.main" && record.why == "" && record.build == "--release"
+
+        // The record holds what `blood cone` prints, and not a path of either checkout.
+        let printed = cone_at(one, "$dir/db-cone", "app.main")?
+        std.r#test.assert_msg(printed.text.starts_with(record.cone), "${printed.text}")
+        for value in [record.cone.clone(), record.entry.clone(), record.build.clone(), record.cc.clone(), record.target.clone()] {
+            std.r#test.assert_msg(!value.contains(dir) && !value.contains("/Users/") && !value.contains("/home/"), "$value")
+        }
+
+        let binary = "$dir/out-one/app"
+        let same = cb_check(one, "$dir/db-cone", binary)?
+        std.r#test.assert_msg(same.code == 0 && same.text.starts_with("match:"), "${same.text}")
+        std.r#test.assert_msg(same.text.contains("claim, not proof") && same.text.contains("blood build app.main"), "${same.text}")
+        cb_app(one, "/// Says how much.\n$src// trailing words\n")
+        assert cb_check(one, "$dir/db-cone", binary)?.code == 0
+        cb_app(one, src.replace("n * 2", "n * 3"))
+        let edited = cb_check(one, "$dir/db-cone", binary)?
+        std.r#test.assert_msg(edited.code == 1 && edited.text.starts_with("differs:"), "${edited.text}")
+
+        cb_build(two, "$dir/db-two", "$dir/out-dev/app", true, mut lib, id)?
+        let dev = cb_check(two, "$dir/db-cone", "$dir/out-dev/app")?
+        std.r#test.assert_msg(dev.code == 1 && dev.text.contains("has no cone record"), "${dev.text}")
+
+        // Changing only the C it links moves the cone and leaves the program's own code.
+        b2b_put(one, "package.blood", "Package { name: \"app\", ffi: Ffi { symbols: [\"magic\"], common: Link { c_sources: [\"m.c\"] } } }\n")
+        b2b_put(one, "lib.blood", "namespace app\nextern service C { fn magic() -> i32 = \"magic\" }\npub fn main() { provide { C } { let _ = C.magic() } }\n")
+        b2b_put(one, "m.c", "int magic(void) { return 1; }\n")
+        cb_build(one, "$dir/db-one", "$dir/out-c/app", false, mut lib, id)?
+        assert cb_check(one, "$dir/db-cone", "$dir/out-c/app")?.code == 0
+        b2b_put(one, "m.c", "int magic(void) { return 2; }\n")
+        let linked = cb_check(one, "$dir/db-cone", "$dir/out-c/app")?
+        std.r#test.assert_msg(linked.code == 1 && linked.text.starts_with("differs:") && linked.text.contains("Only what is linked beside it differs"), "${linked.text}")
+    }
+}
+
+/// An empty Mach-O, then `record`.
+priv fn cb_program(record: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [0xcfu8, 0xfa, 0xed, 0xfe]
+    for _ in 4..32 { out.push(0u8) }
+    for b in record { out.push(b) }
+    out
+}
+
+priv fn cb_said(dir: str, bytes: Vec<u8>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/file", bytes)?
+    let disk = blood.drive_core.system_disk()
+    match cone_binary_record(mut disk, "$dir/file") {
+        .Ok(record) => "claims ${record.cone}"
+        .Err((kind, _)) => kind.clone()
+    }
+}
+
+test "a file that is no program, or makes no single claim, is refused by what is wrong with it" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-binary-bad")?
+        defer { std.os.remove_all(dir) ?? () }
+        let record = blood.cone.record_bytes(blood.cone.Record { cone: "cone1:aa", code: "cone1:cc", why: "", entry: "app.main", compiler: "0", compiler_id: "1", target: "t", build: "--release", cc: "c" })
+        assert cb_said(dir, cb_program(record))? == "claims cone1:aa"
+        assert cb_said(dir, record)? == "not_a_program"
+        assert cb_said(dir, [0xcau8, 0xfe, 0xba, 0xbe, 0, 0, 0, 2])? == "universal_binary"
+        assert cb_said(dir, std.bytes.of_str("notes on a program\n"))? == "not_a_program"
+        assert cb_said(dir, [])? == "not_a_program"
+        assert cb_said(dir, cb_program([]))? == "no_record"
+        assert cb_said(dir, cb_program(record.slice(0, record.len() - 1)))? == "damaged_record"
+        let other = blood.cone.record_bytes(blood.cone.Record { cone: "cone1:bb", code: "cone1:cc", why: "", entry: "app.main", compiler: "0", compiler_id: "1", target: "t", build: "--release", cc: "c" })
+        let both = cb_program(record)
+        for b in other { both.push(b) }
+        assert cb_said(dir, both)? == "several_records"
+        let disk = blood.drive_core.system_disk()
+        assert cone_binary_record(mut disk, dir) is .Err(("not_a_file", _))
+        assert cone_binary_record(mut disk, "$dir/nothing") is .Err(("not_found", _))
+    }
+}
+
+test "a mismatch under another compiler proves nothing, and a match is still only a claim" {
+    let claim = blood.cone.Record { cone: "cone1:aa", code: "cone1:cc", why: "", entry: "app.main", compiler: "0.0.1", compiler_id: "one", target: blood.drive_core.host_target_triple(), build: "--release --opt 2", cc: "c" }
+    let rows: Vec<ConeRow> = [ConeRow { name: "app.main", kind: "fn", cone: "cone1:aa", code: "cone1:cc" }]
+    let same = cone_claim_verdict(claim, rows.view_of(), [], "out/tool", "one", .Compact)
+    std.r#test.assert_msg(same.code == 0 && same.text.contains("claim, not proof") && same.text.contains("blood build app.main -o rebuilt/tool --opt 2 &&"), "${same.text}")
+    let other = cone_claim_verdict(claim, rows.view_of(), [], "out/tool", "two", .Compact)
+    std.r#test.assert_msg(other.code == 0 && other.text.contains("not expected to give the same bytes"), "${other.text}")
+    rows[0].cone = "cone1:bb"
+    let linked = cone_claim_verdict(claim, rows.view_of(), [], "out/tool", "one", .Compact)
+    std.r#test.assert_msg(linked.code == 1 && linked.text.starts_with("differs:") && linked.text.contains("Only what is linked beside it differs"), "${linked.text}")
+    rows[0].code = "cone1:dd"
+    let changed = cone_claim_verdict(claim, rows.view_of(), [], "out/tool", "one", .Compact)
+    std.r#test.assert_msg(changed.code == 1 && changed.text.starts_with("differs:") && changed.text.contains("not the code the binary claims"), "${changed.text}")
+    let unknown = cone_claim_verdict(claim, rows.view_of(), [], "out/tool", "two", .Compact)
+    assert unknown.code == 1 && unknown.text.starts_with("unknown:") && unknown.text.contains("says nothing about the source")
+    rows[0].cone = "cone1:aa"
+    let unnamed = blood.cone.Record { compiler_id: "", ..claim.clone() }
+    let built = cone_claim_verdict(unnamed, rows.view_of(), [], "out/tool", "one", .Compact)
+    std.r#test.assert_msg(built.code == 0 && built.text.contains("does not say which compiler") && built.text.contains("blood build app.main"), "${built.text}")
+    assert cone_claim_verdict(claim, [], [], "out/tool", "one", .Compact).code == 1
+}
+
+test "a record's text goes into no command a shell would read as more" {
+    let claim = blood.cone.Record { cone: "cone1:aa", code: "cone1:cc", why: "", entry: "x; false", compiler: "0", compiler_id: "one", target: blood.drive_core.host_target_triple(), build: "--release ;false", cc: "c" }
+    let rows: Vec<ConeRow> = [ConeRow { name: "app.main", kind: "fn", cone: "cone1:aa", code: "cone1:cc" }]
+    let same = cone_claim_verdict(claim, rows.view_of(), [], "out/a tool", "one", .Compact)
+    std.r#test.assert_msg(same.code == 0 && !same.text.contains("blood build"), "${same.text}")
+    assert cone_shell_word("out/a tool") == "'out/a tool'" && cone_shell_word("out/tool") == "out/tool"
+}
+
+test "a reason with no cone names no source file" {
+    assert blood.emit.cone_record_why("compiler/secret/x.blood:f reaches a closure (fn abc) the program does not hold") == "a function reaches a closure (fn abc) the program does not hold"
+    assert blood.emit.cone_record_why("a layout is missing") == "a layout is missing"
+}

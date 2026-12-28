@@ -1,0 +1,288 @@
+/// The record a built program carries: which cone it claims to be, and what built it.
+///
+/// It is a claim, never proof: anyone can write these bytes into any file. So reading one is
+/// strict. A record that is damaged, two that disagree and a file that is cut short each answer as
+/// that, never as a claim.
+///
+/// The bytes are the 16 magic bytes, the version and the length of the text as little-endian
+/// `u32`s, the text (one `key=value` line per field), and a digest of all of it. A later version
+/// may change the text, never the frame, so an older reader can tell it is newer.
+namespace blood.cone;
+
+priv const RECORD_DOMAIN: str = "blood.cone.record.v1"
+
+/// The bytes a record starts with, last first. A compiler is a program that carries a record of
+/// its own, so nothing in it may hold them in reading order, or it would look like a second one.
+priv const MAGIC_REVERSED: [u8; 16] = [0x00u8, 0x63, 0x65, 0x72, 0x2d, 0x65, 0x6e, 0x6f, 0x63, 0x2d, 0x64, 0x6f, 0x6f, 0x6c, 0x62, 0x7f]
+
+priv const MAGIC_LEN: u64 = 16
+priv const HEAD_LEN: u64 = 24
+priv const DIGEST_LEN: u64 = 32
+priv const VERSION: u64 = 1
+priv const TEXT_LIMIT: u64 = 4096
+priv const VALUE_LIMIT: u64 = 400
+/// A file with more starts of a record than this is not read further.
+priv const STARTS_LIMIT: u64 = 16
+
+/// What a record says. `cone` and `code` are empty when the program has none, and `why` then says why.
+/// No field holds a path, a user, a host or a time: the record goes wherever the binary goes, and
+/// one source must give one binary wherever it is built.
+@derive(std.Json)
+pub struct Record {
+    pub cone: str
+    /// The program's own code: what `cone` covers without the runtime and C it links.
+    pub code: str
+    pub why: str
+    /// The name `blood cone` and `blood build` take.
+    pub entry: str
+    /// The version and identity of the compiler, as `blood version --json` gives them. The identity is
+    /// empty in a build of a compiler, or no two bootstrap stages would give the same bytes.
+    pub compiler: str
+    pub compiler_id: str
+    pub target: str
+    /// The build flags that change the output.
+    pub build: str
+    /// The C compiler that made the machine code, with its flags that name no path.
+    pub cc: str
+}
+
+/// What reading a file for a record found.
+pub enum RecordRead {
+    Found { record: Record }
+    Missing
+    /// A record starts here but its bytes are not the ones written.
+    Damaged
+    /// An intact record of a version this compiler cannot read.
+    Newer { version: u64 }
+    Several
+}
+
+/// A value as one line of printable ASCII, so a record printed to a terminal is only text.
+priv fn record_value(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        if out.len() == VALUE_LIMIT { break }
+        let b = s.byte(i)
+        out.push(if b >= 32u8 && b < 127u8 { b } else { 63u8 })
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn record_keys() -> [str; 9] { ["cone", "code", "why", "entry", "compiler", "compiler-id", "target", "build", "cc"] }
+
+priv fn put_u32(mut out: Vec<u8>, v: u64) {
+    for k in 0..4 { out.push(((v >> (k * 8)) & 255u64).to_u8()) }
+}
+
+priv fn read_u32(bytes: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..4 { v = v | (bytes[at + k].to_u64() << (k * 8)) }
+    v
+}
+
+priv fn put_digest(mut out: Vec<u8>, framed: [u8]) {
+    let h = blood.digest(RECORD_DOMAIN, framed)
+    for word in [h.a, h.b, h.c, h.d] { bind.put_le(mut out.items, word, 8) }
+}
+
+/// The frame around `text`.
+priv fn record_frame(version: u64, text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for k in 0..MAGIC_LEN { out.push(MAGIC_REVERSED[MAGIC_LEN - 1 - k]) }
+    put_u32(mut out, version)
+    put_u32(mut out, text.len)
+    for i in 0..text.len { out.push(text[i]) }
+    let digest: Vec<u8> = []
+    put_digest(mut digest, out.view_of())
+    for b in digest { out.push(b) }
+    out
+}
+
+/// `record` as the bytes a binary holds.
+pub fn record_bytes(record: Record) -> Vec<u8> {
+    let values = [record.cone.clone(), record.code.clone(), record.why.clone(), record.entry.clone(), record.compiler.clone(), record.compiler_id.clone(), record.target.clone(), record.build.clone(), record.cc.clone()]
+    let keys = record_keys()
+    let text = ""
+    for i in 0..keys.len() {
+        text.push(keys[i])
+        text.push("=")
+        text.push(record_value(values[i]))
+        text.push("\n")
+    }
+    let raw = std.bytes.of_str(text)
+    record_frame(VERSION, raw.view_of())
+}
+
+priv fn record_parse(text: [u8]) -> Option<Record> {
+    for i in 0..text.len { if text[i] != 10u8 && (text[i] < 32u8 || text[i] >= 127u8) { return .None } }
+    let all = std.bytes.to_str(text) ?? return .None
+    let lines = all.split("\n")
+    let keys = record_keys()
+    if lines.len() != keys.len() + 1 || lines[keys.len()] != "" { return .None }
+    let values: Vec<str> = []
+    for i in 0..keys.len() {
+        let head = "${keys[i]}="
+        if !lines[i].starts_with(head) { return .None }
+        values.push(lines[i][head.len()..lines[i].len()].clone())
+    }
+    // A record claims a cone and its code, or says why it has neither.
+    if (values[0] == "") != (values[1] == "") || (values[0] == "") == (values[2] == "") { return .None }
+    .Some(Record {
+        cone: values[0].clone(), code: values[1].clone(), why: values[2].clone(), entry: values[3].clone(),
+        compiler: values[4].clone(), compiler_id: values[5].clone(), target: values[6].clone(),
+        build: values[7].clone(), cc: values[8].clone(),
+    })
+}
+
+priv fn starts_record(file: [u8], at: u64) -> bool {
+    for k in 0..MAGIC_LEN { if file[at + k] != MAGIC_REVERSED[MAGIC_LEN - 1 - k] { return false } }
+    true
+}
+
+/// Where the intact record starting at `at` ends, or `None` when its bytes don't hold together.
+priv fn record_end(file: [u8], at: u64) -> Option<u64> {
+    if file.len - at < HEAD_LEN + DIGEST_LEN { return .None }
+    let len = read_u32(file, at + MAGIC_LEN + 4)
+    if len > TEXT_LIMIT || len > file.len - at - HEAD_LEN - DIGEST_LEN { return .None }
+    let body = at + HEAD_LEN + len
+    let want: Vec<u8> = []
+    put_digest(mut want, file[at..body])
+    for k in 0..DIGEST_LEN { if file[body + k] != want[k] { return .None } }
+    .Some(body + DIGEST_LEN)
+}
+
+/// The record in `file`, the bytes of a whole binary. Copies of one record count once.
+pub fn record_find(file: [u8]) -> RecordRead {
+    if file.len < MAGIC_LEN { return .Missing }
+    let first = MAGIC_REVERSED[MAGIC_LEN - 1]
+    let found: Option<(u64, u64)> = .None
+    let starts: u64 = 0
+    let damaged = false
+    let several = false
+    for at in 0..file.len - MAGIC_LEN + 1 {
+        if file[at] != first || !starts_record(file, at) { continue }
+        starts += 1
+        if starts > STARTS_LIMIT { several = true; break }
+        let .Some(end) = record_end(file, at) else { damaged = true; continue }
+        match found {
+            .None => found = .Some((at, end))
+            .Some((a, b)) => if !same_bytes(file[a..b], file[at..end]) { several = true }
+        }
+    }
+    if damaged { return .Damaged }
+    if several { return .Several }
+    let .Some((at, end)) = found else { return .Missing }
+    let version = read_u32(file, at + MAGIC_LEN)
+    if version > VERSION { return .Newer { version } }
+    if version != VERSION { return .Damaged }
+    match record_parse(file[at + HEAD_LEN..end - DIGEST_LEN]) {
+        .Some(record) => .Found { record }
+        .None => .Damaged
+    }
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i] != b[i] { return false } }
+    true
+}
+
+/// What a file is, as far as finding a record in it goes.
+@derive(Eq, Copy)
+pub enum FileShape {
+    Program
+    /// Its own headers say it is longer than it is.
+    Cut
+    /// A Mach-O holding several architectures, which is not read.
+    Universal
+    NotAProgram
+}
+
+/// Whether `size` bytes from `at` lie inside a file of `len` bytes. Never overflows, so a header
+/// may say anything.
+priv fn within(len: u64, at: u64, size: u64) -> bool { at <= len && size <= len - at }
+
+/// The `n`-byte little-endian number at `at`, or `None` past the end.
+priv fn le_at(file: [u8], at: u64, n: u64) -> Option<u64> {
+    if !within(file.len, at, n) { return .None }
+    let v: u64 = 0
+    for k in 0..n { v = v | (file[at + k].to_u64() << (k * 8)) }
+    .Some(v)
+}
+
+priv fn macho_whole(file: [u8]) -> bool {
+    let count = le_at(file, 16, 4) ?? return false
+    let at: u64 = 32
+    for _ in 0..count {
+        let cmd = le_at(file, at, 4) ?? return false
+        let size = le_at(file, at + 4, 4) ?? return false
+        if size < 8 || !within(file.len, at, size) { return false }
+        // LC_SEGMENT_64: the signature and symbols are in the last segment, so this covers them.
+        if cmd == 25 {
+            let off = le_at(file, at + 40, 8) ?? return false
+            let held = le_at(file, at + 48, 8) ?? return false
+            if !within(file.len, off, held) { return false }
+        }
+        at += size
+    }
+    true
+}
+
+priv fn elf_whole(file: [u8]) -> bool {
+    let ph = le_at(file, 32, 8) ?? return false
+    let sh = le_at(file, 40, 8) ?? return false
+    let ph_size = le_at(file, 54, 2) ?? return false
+    let ph_count = le_at(file, 56, 2) ?? return false
+    let sh_size = le_at(file, 58, 2) ?? return false
+    let sh_count = le_at(file, 60, 2) ?? return false
+    if !within(file.len, ph, ph_size * ph_count) || !within(file.len, sh, sh_size * sh_count) { return false }
+    for i in 0..ph_count {
+        let at = ph + i * ph_size
+        let off = le_at(file, at + 8, 8) ?? return false
+        let held = le_at(file, at + 32, 8) ?? return false
+        if !within(file.len, off, held) { return false }
+    }
+    true
+}
+
+priv fn wasm_whole(file: [u8]) -> bool {
+    let at: u64 = 8
+    loop {
+        if at == file.len { break true }
+        // One section: an id byte, its length as LEB128, then that many bytes.
+        at += 1
+        let size: u64 = 0
+        let shift: u64 = 0
+        loop {
+            if at >= file.len || shift > 28 { return false }
+            let b = file[at]
+            at += 1
+            size = size | ((b & 127u8).to_u64() << shift)
+            if b < 128u8 { break }
+            shift += 7
+        }
+        if !within(file.len, at, size) { break false }
+        at += size
+    }
+}
+
+/// A universal Mach-O starts with a big-endian magic and its number of architectures. A Java class
+/// file has the same first magic, and then its version, which reads as 45 or more.
+priv fn universal(file: [u8]) -> bool {
+    if file.len < 8 || file[0] != 0xcau8 || file[1] != 0xfeu8 || file[2] != 0xbau8 { return false }
+    if file[3] == 0xbfu8 { return true }
+    file[3] == 0xbeu8 && file[4] == 0u8 && file[5] == 0u8 && file[6] == 0u8 && file[7] < 45u8
+}
+
+/// Reads only the headers of the formats a build writes: Mach-O, ELF, WebAssembly and PE (whose
+/// length is not checked).
+pub fn file_shape(file: [u8]) -> FileShape {
+    if universal(file) { return .Universal }
+    let magic = le_at(file, 0, 4) ?? return .NotAProgram
+    let whole = if magic == 0xfeedfacf { macho_whole(file) }
+        else if magic == 0x464c457f { le_at(file, 4, 2) == .Some(0x0102) && elf_whole(file) }
+        else if magic == 0x6d736100 { wasm_whole(file) }
+        else if (magic & 0xffff) == 0x5a4d { true }
+        else { return .NotAProgram }
+    if whole { .Program } else { .Cut }
+}
