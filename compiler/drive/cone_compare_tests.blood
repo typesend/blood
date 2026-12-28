@@ -204,9 +204,9 @@ test "a change to linked C, or to a function it calls back, shows under a generi
 }
 
 @timeout(secs: 180)
-test "a definition hash is not held equal across two std libraries" {
+test "a definition hash is not held equal across two runtimes" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
-        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-std")?
+        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-runtime")?
         defer { std.os.remove_all(dir) ?? () }
         let root = "$dir/ws"
         std.sys.Fs.make_dir_all(root)?
@@ -217,15 +217,18 @@ test "a definition hash is not held equal across two std libraries" {
         cmp_git(root, ["init", "-q"])
         cmp_commit(root)
 
-        let same = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
-        std.r#test.assert_msg(same.code == 0, same.text)
-
-        let prelude = std.sys.Fs.read("$root/std/package.blood") ?? []
-        assert prelude.len() != 0
+        // std code that neither the runtime nor these functions use.
         b2b_put(root, "std/added_for_the_test.blood", "namespace std\npub fn added_for_the_test() -> u64 { 1 }\n")
+        let unrelated = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
+        std.r#test.assert_msg(unrelated.code == 0, unrelated.text)
+
+        let print = std.sys.Fs.read("$root/std/rt/print.blood") ?? []
+        let text = (try str.from_utf8(print)).ok() ?? ""
+        b2b_put(root, "std/rt/print.blood", cmp_sub(text, "RtPrint.printf_i64(\"%lld\", v);", "RtPrint.printf_i64(\"%lld \", v);"))
         let other = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
-        std.r#test.assert_msg(other.code == 3, other.text)
-        std.r#test.assert_msg(other.text.starts_with("can't tell:\n  app.same (the std library differs between the two versions)\n"), other.text)
+        std.r#test.assert_msg(other.code == 1, other.text)
+        std.r#test.assert_msg(other.text.contains("linked C, the runtime or exported functions under these changed:\n  app.one\n"), other.text)
+        std.r#test.assert_msg(other.text.contains("can't tell:\n  app.same (the runtime the compiler adds differs between the two versions)\n"), other.text)
     }
 }
 

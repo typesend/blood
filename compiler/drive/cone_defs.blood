@@ -180,8 +180,9 @@ priv fn cone_def_walk(
 }
 
 /// Give each of `defs` its `def1:` in `report`: on the row it already has, else on a new row. One
-/// that cannot be hashed is listed as skipped with the reason. `details` gets, by name, what tells
-/// a definition's own edit from an edit to what it names.
+/// that cannot be hashed is listed as skipped with the reason, and the first such reason is the
+/// value, `""` when there is none. `details` gets, by name, what tells a definition's own edit from
+/// an edit to what it names.
 priv fn cone_def_rows(
     defs: Vec<ConeDef>,
     mut owner: blood.store_v2.Session,
@@ -194,8 +195,8 @@ priv fn cone_def_rows(
     mut report: ConeReport,
     mut details: Map<str, blood.cone.Detail>,
     fmt: blood.diag.RenderFormat,
-) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
-    if defs.len() == 0 { return .Ok(()) }
+) -> Result<str, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if defs.len() == 0 { return .Ok("") }
     let w = ConeDefWalk {}
     for d in defs { let _ = w.node(d.id) }
     if cone_def_walk(mut owner, disk, lib, sites, staged, records, request, mut w, fmt) is .Err(refused) { return .Err(refused) }
@@ -222,9 +223,7 @@ priv fn cone_def_rows(
             }
         }
     }
-    // One definition without a hash must not cost the others. It is an error only when none has one.
-    if report.hashes.len() == 0 && gap != "" { return .Err(cone_error("cone_gap", gap, fmt)) }
-    .Ok(())
+    .Ok(gap.clone())
 }
 
 /// What `def1:` says about one definition.
@@ -244,9 +243,9 @@ priv fn cone_def_detail(w: ConeDefWalk, n: u64, hashes: Vec<Result<blood.Hash, u
     out
 }
 
-/// The `def1:` of each of `defs`, or why it has none.
+/// The `def1:` of each of `wanted`, or why it has none.
 priv fn cone_def_values(
-    defs: Vec<ConeDef>,
+    wanted: Vec<blood_core.DefId>,
     mut owner: blood.store_v2.Session,
     disk: blood.drive_core.Disk,
     lib: QueryStd,
@@ -257,14 +256,14 @@ priv fn cone_def_values(
     fmt: blood.diag.RenderFormat,
 ) -> Result<Vec<ConeWritten>, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     let w = ConeDefWalk {}
-    for d in defs { let _ = w.node(d.id) }
+    for id in wanted { let _ = w.node(id) }
     if cone_def_walk(mut owner, disk, lib, sites, staged, records, request, mut w, fmt) is .Err(refused) { return .Err(refused) }
     let hashes = try { w.hashes()? } catch {
         blood.cone.Gap { reason } => return .Err(cone_error("cone_gap", "no definition hash: $reason", fmt))
     }
     let out: Vec<ConeWritten> = []
-    for d in defs {
-        let n = w.node_of.lookup(d.id) ?? 0
+    for id in wanted {
+        let n = w.node_of.lookup(id) ?? 0
         match hashes[n] {
             .Ok(hash) => out.push(ConeWritten { hash: .Some(hash), detail: .Some(cone_def_detail(w, n, hashes)) })
             .Err(cause) => out.push(ConeWritten { why: w.why(n, cause) })

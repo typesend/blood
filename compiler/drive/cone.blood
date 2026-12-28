@@ -12,7 +12,7 @@ namespace blood.drive;
 
 /// `binary` is the file `--binary` names, `claim` what its record says once read, and `target` the
 /// triple it was built for when that is not this host.
-pub struct ConeRequest { pub targets: Vec<str>, pub compare: Option<str> = .None, pub binary: str = "", pub defs: bool = false, target: str = "", claim: Option<blood.cone.Record> = .None }
+pub struct ConeRequest { pub targets: Vec<str>, pub compare: Option<str> = .None, pub binary: str = "", target: str = "", claim: Option<blood.cone.Record> = .None, defs: bool = false }
 
 /// One identified root. `cone` is what running it depends on; `code` leaves out the runtime and
 /// the C it links, so two functions with one `code` are the same function under two names. `def` is
@@ -42,6 +42,8 @@ priv struct ConeCandidate { priv name: blood_core.DefName, priv id: blood_core.D
 /// none, which only a comparison goes on from.
 priv struct ConeGroup { priv names: Vec<blood_core.DefName>, priv native: Option<blood.Hash>, priv unread: str = "" }
 
+priv const CONE_GENERIC: str = "generic: each instance has its own hash"
+priv const CONE_OPEN: str = "open: its caller chooses the layers it runs with"
 /// How much of a hash a list shows: its prefix and twelve digits.
 priv const HASH_SHOWN: u64 = 17
 
@@ -69,7 +71,8 @@ priv fn cone_render(report: ConeReport, fmt: blood.diag.RenderFormat) -> blood.d
 }
 
 /// Sort the named definitions into roots to close, definitions to hash as written, and others.
-/// With `defs_only` nothing is closed. `every` hashes impls and layers as written too.
+/// With `defs_only` nothing is closed. `every` hashes impls and layers as written too. With
+/// `hash_defs` a function that cannot be closed is hashed as written and not listed as skipped.
 priv fn cone_candidates(
     mut owner: blood.store_v2.Session,
     names: Vec<blood_core.DefName>,
@@ -80,6 +83,7 @@ priv fn cone_candidates(
     mut defs: Vec<ConeDef>,
     defs_only: bool,
     every: bool,
+    hash_defs: bool,
 ) -> Result<Vec<ConeCandidate>, str> needs { std.sys.Fs } {
     let out: Vec<ConeCandidate> = []
     for name in names {
@@ -119,6 +123,7 @@ priv fn cone_candidates(
                     ""
                 }
                 else if func.intrinsic is .Some { CONE_INTRINSIC }
+                else if func.type_params.len() != 0 && !hash_defs { CONE_GENERIC }
                 else if func.type_params.len() != 0 {
                     defs.push(ConeDef { name: name.clone(), id, kind: "generic" })
                     ""
@@ -162,9 +167,17 @@ priv fn cone_row(prog: blood.query.ClosedBundle, name: str, group: ConeGroup, mu
     ConeRow { name: name.clone(), kind: if prog.entry is .Tests { "test" } else { "fn" }, run: blood.cone.run_text(whole), code: blood.cone.code_text(code) }
 }
 
+/// Whether some row has a cone, or a hash as written for a definition nothing was refused for.
+priv fn cone_any_hashed(report: ConeReport) -> bool {
+    let skipped = Set.new<str>()
+    for skip in report.skipped { let _ = skipped.insert_str_view(skip.name) }
+    for row in report.hashes { if row.run != "" || !skipped.contains_str(row.name) { return true } }
+    false
+}
+
 fn exec_cone(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, req: ConeRequest, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     if req.compare is .Some(base) { return cone_compare(inv, root, identity, req, base, mut prof)? }
-    let side = ConeSide { claim: req.claim.clone(), binary: req.binary.clone(), defs: req.defs }
+    let side = ConeSide { claim: req.claim.clone(), binary: req.binary.clone(), defs_only: req.defs }
     cone_read(inv, root, mut lib, identity, req.targets, mut prof, mut side)?
 }
 
@@ -216,7 +229,9 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
 
     let report = ConeReport { hashes: [], skipped: [] }
     let defs: Vec<ConeDef> = []
-    let selected = match cone_candidates(mut owner, names, tests, ids, request.parameters, mut report.skipped, mut defs, side.defs, side.keep) {
+    // A binary check asks about the cones alone.
+    let hash_defs = side.claim is .None
+    let selected = match cone_candidates(mut owner, names, tests, ids, request.parameters, mut report.skipped, mut defs, side.defs_only, side.keep, hash_defs) {
         .Ok(value) => value
         .Err(why) => return qv2_b2b_host_fault(why, fmt)
     }
@@ -226,14 +241,18 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
     if compiling { defs.clear() }
     else if side.keep { for c in candidates { let _ = side.closable.insert(cone_label(c.name)) } }
     let defining = request.clone()
-    if side.defs {
+    if side.defs_only {
         let details = Map.new<str, blood.cone.Detail>()
-        if cone_def_rows(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut report, mut details, fmt) is .Err(refused) { return refused }
+        match cone_def_rows(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut report, mut details, fmt) {
+            .Err(refused) => return refused
+            .Ok(why) => if report.hashes.len() == 0 && why != "" { return cone_error("cone_gap", why, fmt) }
+        }
         if fmt is .Json {
             let surface = cone_public(names.view_of(), decls.view_of())
             report.surface = cone_surface(surface, report.hashes, report.skipped, details)
             if cone_surface_c(root, surface, decls.view_of(), ids, mut owner, mut disk, lib, sites, staged, edits_len, defining, mut report.linked_c, fmt) is .Err(refused) { return refused }
         }
+        side.done = true
         return cone_render(report, fmt)
     }
     // Check every candidate first, so a broken program reports its errors instead of a cone.
@@ -254,7 +273,11 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
         for c in candidates {
             if c.needs_check {
                 let open = try { prof_k2_access_open(mut cs, c.id)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
-                if !(open is .Some(false)) { defs.push(ConeDef { name: c.name.clone(), id: c.id, kind: "open" }); continue }
+                if !(open is .Some(false)) {
+                    if hash_defs { defs.push(ConeDef { name: c.name.clone(), id: c.id, kind: "open" }) }
+                    else { report.skipped.push(ConeSkip { name: cone_label(c.name), reason: CONE_OPEN }) }
+                    continue
+                }
             }
             defs.push(ConeDef { name: c.name.clone(), id: c.id, kind: if c.is_test { "test" } else { "fn" } })
             if !side.keep || compiling { by_pkg.push_entry(c.name.pkg.clone(), c.name.clone()) }
@@ -332,8 +355,6 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .Prepare)
         }
     }
-    // Before the definition hashes: a target that has no cone at all is still refused.
-    if !side.keep && report.hashes.len() == 0 && gap is .Some(refused) { return refused }
     // A comparison takes the definition hashes as values, not as rows.
     let unlisted = Map.new<str, blood.cone.Detail>()
     if compiling {
@@ -342,9 +363,25 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
         if cone_def_side(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut side, fmt) is .Err(refused) { return refused }
         cone_uncoded(mut owner, names, ids, report.skipped, mut side)
         if cone_def_besides(root, decls.view_of(), ids, mut owner, mut disk, lib, sites, staged, edits_len, defining, mut side, fmt) is .Err(refused) { return refused }
-        side.std = cone_std_digest(mut disk, root, program)
-    } else if cone_def_rows(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut report, mut unlisted, fmt) is .Err(refused) { return refused }
+        match cone_def_runtime(decls.view_of(), ids, mut owner, disk, lib, sites, staged, edits_len, defining, fmt) {
+            .Ok(value) => side.runtime = value
+            .Err(refused) => return refused
+        }
+    }
     side.done = true
+    // A function without a cone still has its hash as written, and keeps its reason for having none.
+    let no_def = ""
+    if hash_defs && !side.keep {
+        match cone_def_rows(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut report, mut unlisted, fmt) {
+            .Err(refused) => return refused
+            .Ok(why) => no_def = why.clone()
+        }
+    }
+    if !side.keep {
+        // A hash as written does not stand in for a cone that was refused.
+        if gap is .Some(refused) && !cone_any_hashed(report) { return refused }
+        if report.hashes.len() == 0 && no_def != "" { return cone_error("cone_gap", no_def, fmt) }
+    }
     if side.claim is .Some(claim) { return cone_claim_verdict(claim, report.hashes.view_of(), report.skipped.view_of(), side.binary, identity.image.hex(), fmt) }
     cone_render(report, fmt)
 }
