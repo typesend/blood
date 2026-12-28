@@ -1,0 +1,304 @@
+/// What differs between two versions of a set of functions that were already hashed. It reads no
+/// source, no store and no repository, so anything that has two lists of cones can ask it.
+namespace blood.cone;
+
+/// A function another one refers to. `key` says which definition it is and `name` is what a
+/// reader calls it.
+pub struct Callee { pub key: str, pub name: str, pub code: blood.Hash }
+
+/// What tells a function's own edit from an edit to something it calls.
+pub struct Detail {
+    /// The function's own code with its closures, constants and layouts, without what it calls.
+    pub own: blood.Hash
+    /// What it calls, in the order its code refers to them.
+    pub calls: Vec<Callee>
+    /// Calls only the call graph knows. Their order means nothing.
+    pub loose: Vec<Callee>
+}
+
+/// One definition of one version.
+pub struct Function {
+    pub name: str
+    /// The hash of its code and everything that code reaches. `None` when it has none.
+    pub code: Option<blood.Hash> = .None
+    /// What runs beside that code: linked C, the runtime and exported functions. Having no C has
+    /// a hash too, so `None` on a function with `code` means this could not be read.
+    pub linked: Option<blood.Hash> = .None
+    pub detail: Option<Detail> = .None
+    /// Why it has no `code`, or why `linked` could not be read.
+    pub note: str = ""
+    /// The hash of its definition as written. It only separates an edited definition that has no
+    /// `code` from an untouched one; it is never a reason to call two things the same.
+    pub definition: Option<blood.Hash> = .None
+    /// A definition that is not itself a function: listed only when its definition differs.
+    pub only_if_edited: bool = false
+}
+
+/// A function on both sides whose code differs. `own` is `None` when a side has no [[Detail]].
+@derive(std.Json)
+pub struct Change { pub name: str, pub own: Option<bool> = .None, pub through: Vec<str> = [] }
+
+/// Code that only one side has under one name and only the other side under another. Several
+/// names on a side mean several functions share that code, and which became which can't be told.
+@derive(std.Json)
+pub struct Rename { pub from: Vec<str>, pub to: Vec<str> }
+
+/// A definition and, unless it is plainly added or removed, what is known about it.
+@derive(std.Json)
+pub struct Entry { pub name: str, pub note: str = "" }
+
+@derive(std.Json)
+pub struct Comparison {
+    pub changed: Vec<Change> = []
+    pub renamed: Vec<Rename> = []
+    pub added: Vec<Entry> = []
+    pub removed: Vec<Entry> = []
+    /// Functions whose C, runtime or exported functions differ, whether or not their code does.
+    pub linked: Vec<str> = []
+    /// Definitions with no code to compare, such as generics, whose definition differs: they were
+    /// edited, and what that does to the program can't be told.
+    pub edited: Vec<Entry> = []
+    /// On both sides with no hash to compare and no edit seen, or a name held twice.
+    pub unknown: Vec<Entry> = []
+    pub unchanged: u64 = 0
+}
+
+/// Whether the two versions are the same, differ (an edit counts, whatever its effect), or show
+/// no difference but hold something that could not be compared.
+@derive(Copy, Eq)
+pub enum Verdict { Same, Differs, Unsure }
+
+pub fn Comparison.verdict(c: Comparison) -> Verdict {
+    let uneven = for r in c.renamed { if r.from.len() != r.to.len() { break true } } else { false }
+    if uneven || c.changed.len() + c.added.len() + c.removed.len() + c.linked.len() + c.edited.len() != 0 { .Differs }
+    else if c.unknown.len() != 0 { .Unsure }
+    else { .Same }
+}
+
+priv const SHARED_NAME: str = "more than one definition has this name"
+priv const UNREAD: str = "what runs beside it, such as linked C, could not be hashed"
+
+/// `side` by name. A name it holds twice can't be matched, so it goes to `doubled`.
+priv fn named(side: Vec<Function>, mut doubled: Set<str>) -> Map<str, u64> {
+    let out = Map.with_capacity<str, u64>(side.len())
+    for i in 0..side.len() {
+        if out.contains(side[i].name) { let _ = doubled.insert(side[i].name.clone()) }
+        else { out.insert(side[i].name.clone(), i) }
+    }
+    out
+}
+
+priv fn same_callee(a: Callee, b: Callee) -> bool { a.key == b.key || a.code.eq(b.code) }
+
+priv fn same_calls(a: Vec<Callee>, b: Vec<Callee>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same_callee(a[i], b[i]) { return false } }
+    true
+}
+
+/// `same_calls` for edges without an order: pair by key first, then what is left by code.
+priv fn same_loose(a: Vec<Callee>, b: Vec<Callee>) -> bool {
+    if a.len() != b.len() { return false }
+    let used = [false for _ in 0..a.len()]
+    let left: Vec<u64> = []
+    for j in 0..b.len() {
+        let paired = for i in 0..a.len() { if !used[i] && a[i].key == b[j].key { used[i] = true; break true } } else { false }
+        if !paired { left.push(j) }
+    }
+    for j in left {
+        let paired = for i in 0..a.len() { if !used[i] && a[i].code.eq(b[j].code) { used[i] = true; break true } } else { false }
+        if !paired { return false }
+    }
+    true
+}
+
+/// The names of the callees both versions call whose code differs.
+priv fn changed_callees(old: Detail, new: Detail) -> Vec<str> {
+    let before = Map.new<str, Vec<blood.Hash>>()
+    for c in old.calls { before.push_entry(c.key.clone(), c.code) }
+    for c in old.loose { before.push_entry(c.key.clone(), c.code) }
+    let names = Set.new<str>()
+    let now = new.calls.clone()
+    for c in new.loose { now.push(c.clone()) }
+    for c in now {
+        let .Some(codes) = before.lookup(c.key) else { continue }
+        let kept = for code in codes { if code.eq(c.code) { break true } } else { false }
+        if !kept { let _ = names.insert(c.name.clone()) }
+    }
+    let out = [n.clone() for n in names.items_view()]
+    out.sort()
+    out
+}
+
+/// The change between two versions of one function whose code differs.
+priv fn change_of(old: Function, new: Function) -> Change {
+    let out = Change { name: new.name.clone() }
+    let .Some(a) = old.detail.clone() else { return out }
+    let .Some(b) = new.detail.clone() else { return out }
+    out.own = .Some(!a.own.eq(b.own) || !same_calls(a.calls, b.calls) || !same_loose(a.loose, b.loose))
+    out.through = changed_callees(a, b)
+    out
+}
+
+/// Why a pair that can't be compared by code has none.
+priv fn why_uncoded(old: Function, new: Function) -> str {
+    if new.code is .None { new.note.clone() } else { old.note.clone() }
+}
+
+/// Both definitions were read and they are the same.
+priv fn untouched(old: Function, new: Function) -> bool {
+    match (old.definition, new.definition) { (.Some(a), .Some(b)) => a.eq(b), _ => false }
+}
+
+/// Both definitions were read and they differ.
+priv fn rewritten(old: Function, new: Function) -> bool {
+    match (old.definition, new.definition) { (.Some(a), .Some(b)) => !a.eq(b), _ => false }
+}
+
+/// The last segment of a dotted name.
+priv fn short_name(name: str) -> str {
+    let parts = name.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+/// Judge what runs beside functions matched by their code: `old[from]` became `new[to]`. Which
+/// became which may not be known, so each side is taken as a set. False when that could not be
+/// compared, and then each of `new[to]` is listed as unknown.
+priv fn beside(old: Vec<Function>, new: Vec<Function>, from: Vec<u64>, to: Vec<u64>, mut out: Comparison) -> bool {
+    let before = Set.new<str>()
+    let after = Set.new<str>()
+    let why: Vec<str> = []
+    for i in from {
+        match old[i].linked {
+            .Some(h) => { let _ = before.insert(h.hex()) }
+            .None => why.push(old[i].note.clone())
+        }
+    }
+    for j in to {
+        match new[j].linked {
+            .Some(h) => { let _ = after.insert(h.hex()) }
+            .None => why.push(new[j].note.clone())
+        }
+    }
+    if why.len() != 0 {
+        let note = for n in why { if n != "" { break n.clone() } } else { UNREAD }
+        for j in to { out.unknown.push(Entry { name: new[j].name.clone(), note: note.clone() }) }
+        return false
+    }
+    let same = before.len() == after.len() && (for h in after.items_view() { if !before.contains(h) { break false } } else { true })
+    if !same { for j in to { out.linked.push(new[j].name.clone()) } }
+    true
+}
+
+/// Positions of functions that only one side has, sharing one code.
+priv struct Moved { priv from: Vec<u64> = [], priv to: Vec<u64> = [] }
+
+/// Pair `moved.from` with `moved.to`: first those that kept their short name, then the last two
+/// left. More than that is reported as one group, not guessed at.
+priv fn pair_names(old: Vec<Function>, new: Vec<Function>, move moved: Moved, mut out: Comparison) {
+    let from = Map.new<str, Vec<u64>>()
+    let to = Map.new<str, Vec<u64>>()
+    for i in moved.from { from.push_entry(short_name(old[i].name), i) }
+    for j in moved.to { to.push_entry(short_name(new[j].name), j) }
+    let paired_from = Set.new<u64>()
+    let paired_to = Set.new<u64>()
+    for short in from.keys_view() {
+        let a = from.lookup(short) ?? []
+        let b = to.lookup(short) ?? []
+        if a.len() != 1 || b.len() != 1 { continue }
+        let _ = paired_from.insert(a[0])
+        let _ = paired_to.insert(b[0])
+        out.renamed.push(Rename { from: [old[a[0]].name.clone()], to: [new[b[0]].name.clone()] })
+        let _ = beside(old, new, [a[0]], [b[0]], mut out)
+    }
+    let a = [i for i in moved.from if !paired_from.contains(i)]
+    let b = [j for j in moved.to if !paired_to.contains(j)]
+    if a.len() == 0 { for j in b { out.added.push(Entry { name: new[j].name.clone() }) } }
+    else if b.len() == 0 { for i in a { out.removed.push(Entry { name: old[i].name.clone() }) } }
+    else {
+        out.renamed.push(Rename { from: [old[i].name.clone() for i in a], to: [new[j].name.clone() for j in b] })
+        let _ = beside(old, new, a, b, mut out)
+    }
+}
+
+/// Compare `old` with `new`. Every definition of both ends up in the answer or in `unchanged`,
+/// except one marked `only_if_edited` whose definition is the same under some name.
+pub fn compare(old: Vec<Function>, new: Vec<Function>) -> Comparison {
+    let out = Comparison {}
+    let doubled = Set.new<str>()
+    let before = named(old, mut doubled)
+    let after = named(new, mut doubled)
+    for name in doubled.items_view() { out.unknown.push(Entry { name: name.clone(), note: SHARED_NAME }) }
+
+    let names = [f.name.clone() for f in new]
+    for f in old { if !after.contains(f.name) { names.push(f.name.clone()) } }
+    names.sort()
+
+    let groups = Map.new<str, Moved>()
+    let edited_gone: Vec<u64> = []
+    let edited_new: Vec<u64> = []
+    let previous = ""
+    for name in names {
+        if name == previous || doubled.contains(name) { continue }
+        previous = name.clone()
+        match (before.lookup(name), after.lookup(name)) {
+            (.Some(i), .Some(j)) => {
+                let a = old[i]
+                let b = new[j]
+                match (a.code, b.code) {
+                    (.Some(x), .Some(y)) => {
+                        let read = beside(old, new, [i], [j], mut out)
+                        if !x.eq(y) { out.changed.push(change_of(a, b)) } else if read { out.unchanged += 1 }
+                    }
+                    _ => {
+                        if a.linked is .Some(x) && b.linked is .Some(y) && !x.eq(y) { out.linked.push(name.clone()) }
+                        let why = why_uncoded(a, b)
+                        if rewritten(a, b) { out.edited.push(Entry { name: name.clone(), note: why }) }
+                        else if !(a.only_if_edited && b.only_if_edited && untouched(a, b)) {
+                            out.unknown.push(Entry { name: name.clone(), note: if untouched(a, b) { "$why; its definition is unchanged" } else { why } })
+                        }
+                    }
+                }
+            }
+            (.Some(i), .None) => {
+                let a = old[i]
+                if a.only_if_edited { edited_gone.push(i) }
+                else if a.code is .Some(code) {
+                    let group = groups.remove(code.hex()) ?? Moved {}
+                    group.from.push(i)
+                    groups.insert(code.hex(), move group)
+                } else { out.removed.push(Entry { name: name.clone(), note: a.note.clone() }) }
+            }
+            (.None, .Some(j)) => {
+                let b = new[j]
+                if b.only_if_edited { edited_new.push(j) }
+                else if b.code is .Some(code) {
+                    let group = groups.remove(code.hex()) ?? Moved {}
+                    group.to.push(j)
+                    groups.insert(code.hex(), move group)
+                } else { out.added.push(Entry { name: name.clone(), note: b.note.clone() }) }
+            }
+            (.None, .None) => ()
+        }
+    }
+    for code in groups.keys_view() {
+        let group = groups.lookup(code) ?? continue
+        pair_names(old, new, Moved { from: group.from.clone(), to: group.to.clone() }, mut out)
+    }
+    // A definition that only changed its name is not an edit, so it is left out.
+    let matched = Set.new<u64>()
+    for j in edited_new {
+        let b = new[j]
+        let same = for i in edited_gone { if !matched.contains(i) && untouched(old[i], b) { let _ = matched.insert(i); break true } } else { false }
+        if !same { out.added.push(Entry { name: b.name.clone(), note: b.note.clone() }) }
+    }
+    for i in edited_gone { if !matched.contains(i) { out.removed.push(Entry { name: old[i].name.clone(), note: old[i].note.clone() }) } }
+
+    out.renamed.sort_by({ a, b => a.from[0].cmp(b.from[0]) })
+    out.linked.sort()
+    out.edited.sort_by({ a, b => a.name.cmp(b.name) })
+    out.added.sort_by({ a, b => a.name.cmp(b.name) })
+    out.removed.sort_by({ a, b => a.name.cmp(b.name) })
+    out.unknown.sort_by({ a, b => a.name.cmp(b.name) })
+    out
+}
