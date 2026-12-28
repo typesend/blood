@@ -1,0 +1,98 @@
+/// Tests for `cone_lock.blood`: the sidecar renders canonically and reads back unchanged, a file
+/// this compiler can't read is said to be so rather than failing, and an entry stands only while
+/// every tree it was made from is the one still locked.
+namespace blood.drive_core;
+
+priv fn cl_hash(c: str) -> str { "blake3:${c.repeat(64)}" }
+
+priv fn cl_dep(name: str, c: str, deps: Vec<str> = []) -> LockedDep {
+    LockedDep { name: name.clone(), hash: cl_hash(c), rev: "r", deps: deps.clone() }
+}
+
+priv fn cl_entry(lock: PackageLock, d: LockedDep) -> ConeLockPackage {
+    ConeLockPackage { name: d.name.clone(), hash: d.hash.clone(), deps_hash: cone_lock_deps_hash(lock, d.name) }
+}
+
+test "a sidecar renders sorted and reads back as itself" {
+    let cones = ConeLock {
+        format: "def1",
+        blood_version: "0.0.25",
+        std: "blake3:bb",
+        packages: [
+            ConeLockPackage { name: "zed", hash: cl_hash("1"), not_hashed: "it says \"no\"", linked_c_why: "gone" },
+            ConeLockPackage { name: "app", hash: cl_hash("2"), deps_hash: cl_hash("3"), linked_c: "c1", functions: [
+                ConeLockFn { name: "app.two", why: "it links C that calls back" },
+                ConeLockFn { name: "app.one", def: "def1:00" },
+            ] },
+        ],
+    }
+    let text = render_cone_lock(cones)
+    let want = "ConeLock {\n  schema_version: 1\n  format: \"def1\"\n  blood_version: \"0.0.25\"\n  std: \"blake3:bb\"\n  packages: [\n"
+    want.push("    ConePackage {\n      name: \"app\"\n      hash: \"${cl_hash("2")}\"\n      deps_hash: \"${cl_hash("3")}\"\n      linked_c: \"c1\"\n      functions: [\n")
+    want.push("        Fn { name: \"app.one\", def: \"def1:00\" }\n")
+    want.push("        Fn { name: \"app.two\", why: \"it links C that calls back\" }\n      ]\n    }\n")
+    want.push("    ConePackage {\n      name: \"zed\"\n      hash: \"${cl_hash("1")}\"\n      not_hashed: \"it says \\\"no\\\"\"\n      linked_c_why: \"gone\"\n    }\n")
+    want.push("  ]\n}\n")
+    assert text == want
+    match parse_cone_lock(text) {
+        .Read { lock } => {
+            assert render_cone_lock(lock) == text
+            assert lock.packages[1u64].not_hashed == "it says \"no\""
+        }
+        _ => assert false
+    }
+    match parse_cone_lock(render_cone_lock(ConeLock { format: "f", blood_version: "v", std: "s" })) {
+        .Read { lock } => assert lock.packages.len() == 0u64
+        _ => assert false
+    }
+}
+
+test "a later schema is recognized and nothing else in it is read" {
+    match parse_cone_lock("ConeLock { schema_version: 2, shiny: [Thing { a: 1 }] }\n") {
+        .Newer { version } => assert version == 2u64
+        _ => assert false
+    }
+}
+
+test "text that isn't a sidecar is unreadable, never an error" {
+    let head = "schema_version: 1, format: \"f\", blood_version: \"v\", std: \"s\""
+    for bad in [
+        "",
+        "not a lock {",
+        "Lock { deps: [] }",
+        "ConeLock { format: \"f\", blood_version: \"v\", std: \"s\" }",
+        "ConeLock { schema_version: 1 }",
+        "ConeLock { $head, extra: 1 }",
+        "ConeLock { $head, packages: [ConePackage { name: \"p\" }] }",
+        "ConeLock { $head, packages: [ConePackage { name: \"p\", hash: \"h\", functions: [Fn { name: \"f\" }] }] }",
+        "ConeLock { $head, packages: [ConePackage { name: \"p\", hash: \"h\", functions: [Fn { name: \"f\", def: \"d\", why: \"w\" }] }] }",
+        "ConeLock { $head, packages: [ConePackage { name: \"p\", hash: \"h\", functions: [Fn { name: \"f\", code: \"c\" }] }] }",
+    ] {
+        assert parse_cone_lock(bad) is .Unreadable
+    }
+}
+
+test "an entry stands only for the trees it was made from" {
+    let lock = PackageLock { deps: [cl_dep("a", "1", ["b"]), cl_dep("b", "2", ["c"]), cl_dep("c", "3"), cl_dep("d", "4")] }
+    let cones = ConeLock { format: "f", blood_version: "v", std: "s", packages: [cl_entry(lock, d) for d in lock.deps] }
+    assert cone_lock_stale(cones, lock).len() == 0u64
+    assert cone_lock_deps_hash(lock, "c") == ""
+    assert cone_lock_deps_hash(lock, "a") != cone_lock_deps_hash(lock, "b")
+    // A dependency of a dependency moved, so everything that reaches it is out of date.
+    let moved = PackageLock { deps: [cl_dep("a", "1", ["b"]), cl_dep("b", "2", ["c"]), cl_dep("c", "9"), cl_dep("d", "4")] }
+    assert cone_lock_stale(cones, moved) == ["a", "b", "c"]
+    assert cone_lock_entry(cones, moved, moved.deps[3u64]) is .Some(_)
+    let added = PackageLock { deps: [cl_dep("a", "1", ["b"]), cl_dep("e", "5")] }
+    assert cone_lock_stale(cones, added) == ["a", "e"]
+}
+
+test "a sidecar that isn't there is missing, and one that can't be read is unreadable" {
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir("/tmp", "cone-lock-read")?
+        defer { let _ = try std.os.remove_all(root) }
+        assert read_cone_lock("$root/$CONE_LOCK_FILE") is .Missing
+        let disk = system_disk()
+        disk_make_dir(mut disk, "$root/$CONE_LOCK_FILE")?
+        assert read_cone_lock("$root/$CONE_LOCK_FILE") is .Unreadable
+    }
+}

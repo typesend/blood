@@ -1,0 +1,199 @@
+/// `package-cones.lock`: each locked dependency's exported functions as they were when it was
+/// locked, one hash per function. It sits beside `package.lock`, which upstream Blood refuses to read with
+/// fields it doesn't know, and upstream rewrites `package.lock` without knowing this file exists.
+/// So an entry counts only while the locked trees it was made from are still the locked ones, and
+/// nothing but a report ever needs the file.
+namespace blood.drive_core;
+
+/// The schema this compiler writes. A file with a higher one is left alone.
+priv const CONE_LOCK_SCHEMA_VERSION: u64 = 1
+
+pub const CONE_LOCK_FILE: str = "package-cones.lock"
+
+/// One exported function, `impl` or layer: the hash of its definition and all it names, or why it
+/// has none. Exactly one of `def` and `why` is non-empty. `def` carries the prefix of the format.
+/// It leaves out the definition's own name and linked C.
+@derive(Eq, std.Json)
+pub struct ConeLockFn {
+    pub name: str
+    pub def: str = ""
+    pub why: str = ""
+}
+
+/// One locked package. `hash` is the `LockedDep.hash` it was made from, and `deps_hash` pins the
+/// trees of everything it depends on, because a function reaches into those too. `not_hashed` says
+/// why the package has no functions listed.
+@derive(Eq)
+pub struct ConeLockPackage {
+    pub name: str
+    pub hash: str
+    pub deps_hash: str = ""
+    pub not_hashed: str = ""
+    /// The digest of the C the package links, `""` when it links none.
+    pub linked_c: str = ""
+    /// Why that C has no digest.
+    pub linked_c_why: str = ""
+    pub functions: Vec<ConeLockFn> = []
+}
+
+/// `format` names how the hashes were made, `blood_version` the release and `std` the standard
+/// library they were made against. Hashes that differ in any of the three can't be compared.
+@derive(Eq)
+pub struct ConeLock {
+    pub format: str
+    pub blood_version: str
+    pub std: str
+    pub packages: Vec<ConeLockPackage> = []
+}
+
+/// What is on disk.
+pub enum ConeLockFile {
+    Missing
+    Read { lock: ConeLock }
+    /// Written by a later fork, with this `schema_version`.
+    Newer { version: u64 }
+    Unreadable
+}
+
+/// The digest of the name and tree hash of everything `name` depends on in `lock`, direct or not,
+/// and `""` when it depends on nothing.
+pub fn cone_lock_deps_hash(lock: PackageLock, name: str) -> str {
+    let by_name = Map.new<str, u64>()
+    for i in 0..lock.deps.len() { by_name.insert_str_view(lock.deps[i].name, i) }
+    let seen = Set.new<str>()
+    let todo: Vec<str> = [name.clone()]
+    let rows: Vec<str> = []
+    let at: u64 = 0
+    while at < todo.len() {
+        let from = todo[at].clone()
+        at += 1
+        let .Some(i) = by_name.get_cloned(from) else { continue }
+        for child in lock.deps[i].deps {
+            if !seen.insert_str_view(child) { continue }
+            todo.push(child.clone())
+            let pin = match by_name.get_cloned(child) { .Some(c) => lock.deps[c].hash.clone(), .None => "" }
+            rows.push("$child $pin\n")
+        }
+    }
+    if rows.len() == 0 { return "" }
+    let text = ""
+    for row in blood.permute<str>(rows, blood.sort_order<str>(rows)) { text.push(row) }
+    let bytes: Vec<u8> = [text.byte(i) for i in 0..text.len()]
+    "blake3:${blood.digest("blood.cone.lock.deps.v1", bytes.view_of()).hex()}"
+}
+
+/// The entry of `cones` that still describes `d` as `lock` pins it. An entry made from other
+/// trees is as good as none.
+pub fn cone_lock_entry(cones: ConeLock, lock: PackageLock, d: LockedDep) -> Option<ConeLockPackage> {
+    for p in cones.packages {
+        if p.name == d.name && p.hash == d.hash && p.deps_hash == cone_lock_deps_hash(lock, d.name) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// The locked packages `cones` has no current entry for.
+pub fn cone_lock_stale(cones: ConeLock, lock: PackageLock) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in lock.deps {
+        if cone_lock_entry(cones, lock, d) is .None { out.push(d.name.clone()) }
+    }
+    out
+}
+
+priv fn render_cone_fn(f: ConeLockFn, mut out: str) {
+    let value = if f.def != "" { "def: ${lock_quote(f.def)}" } else { "why: ${lock_quote(f.why)}" }
+    out.push("        Fn { name: ${lock_quote(f.name)}, $value }\n")
+}
+
+/// `cones` as canonical text: packages and functions sorted by name, one function to a line.
+pub fn render_cone_lock(cones: ConeLock) -> str {
+    let names = [p.name.clone() for p in cones.packages]
+    let packages = blood.permute<ConeLockPackage>(cones.packages, blood.sort_order<str>(names))
+    let out = "ConeLock {\n  schema_version: ${CONE_LOCK_SCHEMA_VERSION}\n  format: ${lock_quote(cones.format)}\n"
+    out.push("  blood_version: ${lock_quote(cones.blood_version)}\n  std: ${lock_quote(cones.std)}\n")
+    if packages.len() == 0 {
+        out.push("  packages: []\n}\n")
+        return out
+    }
+    out.push("  packages: [\n")
+    for p in packages {
+        out.push("    ConePackage {\n      name: ${lock_quote(p.name)}\n      hash: ${lock_quote(p.hash)}\n")
+        if p.deps_hash != "" { out.push("      deps_hash: ${lock_quote(p.deps_hash)}\n") }
+        if p.not_hashed != "" { out.push("      not_hashed: ${lock_quote(p.not_hashed)}\n") }
+        if p.linked_c != "" { out.push("      linked_c: ${lock_quote(p.linked_c)}\n") }
+        if p.linked_c_why != "" { out.push("      linked_c_why: ${lock_quote(p.linked_c_why)}\n") }
+        if p.functions.len() != 0 {
+            let keys = [f.name.clone() for f in p.functions]
+            let functions = blood.permute<ConeLockFn>(p.functions, blood.sort_order<str>(keys))
+            out.push("      functions: [\n")
+            for f in functions { render_cone_fn(f, mut out) }
+            out.push("      ]\n")
+        }
+        out.push("    }\n")
+    }
+    out.push("  ]\n}\n")
+    out
+}
+
+priv fn cone_lock_fn(tree: blood.Surface, id: blood.SurfaceExprId) -> ConeLockFn fails { ManifestError } {
+    let fields = pkg_fields(tree, id, "Fn", ["name", "def", "why"])?
+    let name = pkg_text(tree, pkg_need(tree, id, fields, "Fn", "name")?, "name")?
+    let def = pkg_text_or(tree, fields, "def", "")?
+    let why = pkg_text_or(tree, fields, "why", "")?
+    if (def == "") == (why == "") {
+        fail ManifestError.WrongShape { at: tree.exprs[id.index()].span, field: "Fn", want: "`def` or `why`" }
+    }
+    ConeLockFn { name, def, why }
+}
+
+priv fn cone_lock_package(tree: blood.Surface, id: blood.SurfaceExprId) -> ConeLockPackage fails { ManifestError } {
+    let fields = pkg_fields(tree, id, "ConePackage", ["name", "hash", "deps_hash", "not_hashed", "linked_c", "linked_c_why", "functions"])?
+    let name = pkg_text(tree, pkg_need(tree, id, fields, "ConePackage", "name")?, "name")?
+    let hash = pkg_text(tree, pkg_need(tree, id, fields, "ConePackage", "hash")?, "hash")?
+    let deps_hash = pkg_text_or(tree, fields, "deps_hash", "")?
+    let not_hashed = pkg_text_or(tree, fields, "not_hashed", "")?
+    let linked_c = pkg_text_or(tree, fields, "linked_c", "")?
+    let linked_c_why = pkg_text_or(tree, fields, "linked_c_why", "")?
+    let functions: Vec<ConeLockFn> = [cone_lock_fn(tree, it)? for it in pkg_list(tree, fields, "functions", "a list of Fn")?]
+    ConeLockPackage { name, hash, deps_hash, not_hashed, linked_c, linked_c_why, functions }
+}
+
+priv fn cone_lock_parsed(source: str) -> ConeLockFile fails { blood.Rejected, ManifestError } {
+    let (tree, root) = blood.parse_data_expr(source)?
+    let (tag, any) = pkg_tag(tree, root, "ConeLock")?
+    let at = tree.exprs[root.index()].span
+    if tag != "ConeLock" { fail ManifestError.ExpectedTag { at, want: "ConeLock" } }
+    let .Some(id) = pkg_field(any, "schema_version") else { fail ManifestError.MissingField { at, tag: "ConeLock", name: "schema_version" } }
+    let e = tree.exprs[id.index()]
+    let blood.SurfaceExprKind.Lit { spelling } = e.kind else {
+        fail ManifestError.WrongShape { at: e.span, field: "schema_version", want: "a number" }
+    }
+    let version = lock_uint_at(e.span, "schema_version", spelling, spelling)?
+    // A later schema may hold fields this one has no name for, so nothing else is read.
+    if version > CONE_LOCK_SCHEMA_VERSION { return .Newer { version } }
+    let fields = pkg_fields(tree, root, "ConeLock", ["schema_version", "format", "blood_version", "std", "packages"])?
+    let format = pkg_text(tree, pkg_need(tree, root, fields, "ConeLock", "format")?, "format")?
+    let blood_version = pkg_text(tree, pkg_need(tree, root, fields, "ConeLock", "blood_version")?, "blood_version")?
+    let std_id = pkg_text(tree, pkg_need(tree, root, fields, "ConeLock", "std")?, "std")?
+    let packages: Vec<ConeLockPackage> = [cone_lock_package(tree, it)? for it in pkg_list(tree, fields, "packages", "a list of ConePackage")?]
+    .Read { lock: ConeLock { format, blood_version, std: std_id, packages } }
+}
+
+/// The text of a `package-cones.lock`. It never fails: a file that can't be read is `Unreadable`,
+/// since no command may stop on it.
+pub fn parse_cone_lock(source: str) -> ConeLockFile {
+    (try cone_lock_parsed(source)).ok() ?? .Unreadable
+}
+
+/// The `package-cones.lock` at `path`.
+pub fn read_cone_lock(path: str) -> ConeLockFile needs { std.os.Libc } {
+    let disk = system_disk()
+    let bytes = try { disk_read(mut disk, path)? } catch {
+        std.NotFound {} => return .Missing
+        IoFailed { .. } => return .Unreadable
+    }
+    let text: str = (try bytes.to_str()).ok() ?? return .Unreadable
+    parse_cone_lock(text)
+}
