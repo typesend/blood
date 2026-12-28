@@ -97,7 +97,7 @@ test "a hash that can't be read is said to be so, not unchanged" {
     let c = u.comparison.clone() ?? blood.cone.Comparison {}
     assert c.unchanged == 0u64 && c.unknown.len() == 1u64
     assert cone_read_hash(cu_def(1u64)) is .Some(_)
-    assert cone_read_hash("cone1:${cu_mark(1u64).hex()}") is .None
+    assert cone_read_hash("run1:${cu_mark(1u64).hex()}") is .None
 }
 
 test "a version that has no record says why, and blames neither package" {

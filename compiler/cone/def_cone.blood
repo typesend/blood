@@ -2,7 +2,7 @@
 /// with every definition it names. It says what someone wrote, so the compiler image, the target,
 /// the runtime the compiler adds and the C a package links are not mixed into it.
 ///
-/// It needs no final code, so it covers what `cone1:` cannot name: a generic function, one whose
+/// It needs no final code, so it covers what `run1:` cannot name: a generic function, one whose
 /// caller supplies a layer, and an impl. A definition has after checking its stored form and its
 /// checked graphs, where every callee, implementation, constant and type is a slot. A requirement
 /// the caller fills stays in the bytes as what it is: a trait bound and the operation called
@@ -16,7 +16,7 @@
 /// it can move when behavior does not.
 namespace blood.cone;
 
-/// Printed before the hex digest. A `def1:` and a `cone1:` value never compare.
+/// Printed before the hex digest. A `def1:` and a `run1:` value never compare.
 pub const DEF_PREFIX: str = "def1:"
 
 /// One definition. `refs` are the node indexes it names in the order its code numbers them, and

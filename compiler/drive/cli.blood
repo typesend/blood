@@ -105,7 +105,7 @@ pub fn resolve_cli_target(raw: str) -> str {
 priv fn command_store_policy(inv: CliInvocation) -> StorePolicy {
     match inv.cmd {
         Command.BuildStdStore { .. } => StorePolicy.NoStore,
-        .Cone { req } if req.binary != "" && req.targets.len() == 0 => StorePolicy.NoStore,
+        .Hash { req } if req.binary != "" && req.targets.len() == 0 => StorePolicy.NoStore,
         _ => verb_store_policy(inv.verb),
     }
 }
@@ -151,7 +151,7 @@ priv fn exec_self_opening(
             blood.diag.Rendered { text: "", code: lsp_run_stdio(LspBackendConfig { db, db_from_env: inv.db_explicit && !inv.db_from_flag, slot: inv.slot.clone(), branch: inv.branch.clone(), errors: inv.errors, identity: id }) }
         }
         Command.Guide { topic } => exec_guide(topic, inv.format)
-        .Cone { req } => cone_binary_show(req, inv.format)
+        .Hash { req } => cone_binary_show(req, inv.format)
         Command.BuildStdStore { dir } => {
             // The V1 `SegStore` std build is retired: only the K2 std pack is built.
             if !disk.is_system() {
@@ -180,10 +180,10 @@ priv fn exec_self_opening(
 
 /// Whether `code` is a non-error exit status for a non-refused `cmd` (exit 0 for every verb,
 /// plus exit 1 for `blood update --check`, which reports that an update is available, and exits 1
-/// and 3 for `blood cone --compare`, which report a change or a function it can't compare).
+/// and 3 for `blood hash --compare`, which report a change or a function it can't compare).
 priv fn cli_exit_is_non_error(cmd: Command, code: u8) -> bool {
     code == 0u8 || (code == 1u8 && cmd is Command.Update { check: true, .. })
-        || ((code == 1u8 || code == 3u8) && cmd is .Cone { req } && req.compare is .Some)
+        || ((code == 1u8 || code == 3u8) && cmd is .Hash { req } && req.compare is .Some)
 }
 
 /// Whether `out` is a rendered `blood lint --dead` report (exit 1 when dead definitions or lint

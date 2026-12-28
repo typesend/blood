@@ -7,7 +7,7 @@ fn qv2_target_triple(cmd: Command) -> str {
         .Build { target, .. } if target != "" => resolve_cli_target(target)
         .Run { target, .. } if target != "" => resolve_cli_target(target)
         .Profile { req } if req.target != "" => resolve_cli_target(req.target)
-        .Cone { req } if req.target != "" => req.target.clone()
+        .Hash { req } if req.target != "" => req.target.clone()
         _ => blood.drive_core.host_target_triple()
     }
 }

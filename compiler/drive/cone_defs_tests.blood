@@ -7,7 +7,7 @@ priv fn defs_run(root: str, db: str, target: str, image: u64 = 77, defs: bool = 
     let lib = QueryStd {}
     let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 1, c: 1, d: image }, "")?
     let req = ConeRequest { targets: [target.clone()], defs }
-    exec_cone(b2b_inv(db, .Cone { req: req.clone() }), root, mut lib, id, req, mut prof)?
+    exec_cone(b2b_inv(db, .Hash { req: req.clone() }), root, mut lib, id, req, mut prof)?
 }
 
 /// The `def1:` of `app.f` when `src` is the whole program, or what was printed instead.
@@ -137,7 +137,7 @@ test "a function with a cone carries its definition hash beside it" {
         b2b_put("$dir/app", "lib.blood", "namespace app\npub fn plain(n: u64) -> u64 { n + 1 }\n")
         let plain = defs_run("$dir/app", "$dir/db", "app.plain")?
         let written = defs_run("$dir/app", "$dir/db", "app.plain", 77, true)?
-        assert plain.code == 0 && plain.text.starts_with(blood.cone.CONE_PREFIX)
+        assert plain.code == 0 && plain.text.starts_with(blood.cone.RUN_PREFIX)
         assert written.text.starts_with(blood.cone.DEF_PREFIX)
     }
 }
@@ -157,11 +157,14 @@ test "`--defs` hashes every function, impl and layer, and says what each row is"
         assert hashed == 4
         // A function's own row carries the same hash whatever else was asked for.
         let one = defs_run("$dir/app", "$dir/db", "app.plain", 77, true)?
-        assert all.text.contains(one.text.trim())
+        assert one.text.len() > 69 && one.text.contains("  app.plain")
+        // A list shows the start of it, and one row alone the whole.
+        let shown = "${one.text[0u64..HASH_SHOWN]}  app.plain\n"
+        assert all.text.contains(shown)
         b2b_put("$dir/app", "lib.blood", src.replace("fn hi(x: Self) -> u64 { 1 }", "fn hi(x: Self) -> u64 { 2 }"))
         let edited = defs_run("$dir/app", "$dir/db", "app", 77, true)?
         assert edited.code == 0
-        assert edited.text.contains(one.text.trim())
+        assert edited.text.contains(shown)
         assert edited.text != all.text
     }
 }

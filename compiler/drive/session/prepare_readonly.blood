@@ -106,7 +106,7 @@ fn qv2_b2b_runtime(
 pub enum Qv2Roots {
     /// Exact non-test definitions a `--prove` target resolved. None keeps the workspace scope.
     Defs(Vec<blood_core.DefName>)
-    /// Exact functions and tests `blood cone` identifies.
+    /// Exact functions and tests `blood hash` identifies.
     Cones(Vec<blood_core.DefName>)
     /// Every non-test declaration with one of these dotted names, such as a generated driver's
     /// entry. None keeps the workspace scope.

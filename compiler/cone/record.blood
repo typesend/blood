@@ -13,7 +13,7 @@ priv const RECORD_DOMAIN: str = "blood.cone.record.v1"
 
 /// The bytes a record starts with, last first. A compiler is a program that carries a record of
 /// its own, so nothing in it may hold them in reading order, or it would look like a second one.
-priv const MAGIC_REVERSED: [u8; 16] = [0x00u8, 0x63, 0x65, 0x72, 0x2d, 0x65, 0x6e, 0x6f, 0x63, 0x2d, 0x64, 0x6f, 0x6f, 0x6c, 0x62, 0x7f]
+priv const MAGIC_REVERSED: [u8; 16] = [0x00u8, 0x63, 0x65, 0x72, 0x2d, 0x68, 0x73, 0x61, 0x68, 0x2d, 0x64, 0x6f, 0x6f, 0x6c, 0x62, 0x7f]
 
 priv const MAGIC_LEN: u64 = 16
 priv const HEAD_LEN: u64 = 24
@@ -29,11 +29,11 @@ priv const STARTS_LIMIT: u64 = 16
 /// one source must give one binary wherever it is built.
 @derive(std.Json)
 pub struct Record {
-    pub cone: str
+    pub run: str
     /// The program's own code: what `cone` covers without the runtime and C it links.
     pub code: str
     pub why: str
-    /// The name `blood cone` and `blood build` take.
+    /// The name `blood hash` and `blood build` take.
     pub entry: str
     /// The version and identity of the compiler, as `blood version --json` gives them. The identity is
     /// empty in a build of a compiler, or no two bootstrap stages would give the same bytes.
@@ -68,7 +68,7 @@ priv fn record_value(s: str) -> str {
     std.bytes.to_str(out.view_of()) ?? ""
 }
 
-priv fn record_keys() -> [str; 9] { ["cone", "code", "why", "entry", "compiler", "compiler-id", "target", "build", "cc"] }
+priv fn record_keys() -> [str; 9] { ["run", "code", "why", "entry", "compiler", "compiler-id", "target", "build", "cc"] }
 
 priv fn put_u32(mut out: Vec<u8>, v: u64) {
     for k in 0..4 { out.push(((v >> (k * 8)) & 255u64).to_u8()) }
@@ -100,7 +100,7 @@ priv fn record_frame(version: u64, text: [u8]) -> Vec<u8> {
 
 /// `record` as the bytes a binary holds.
 pub fn record_bytes(record: Record) -> Vec<u8> {
-    let values = [record.cone.clone(), record.code.clone(), record.why.clone(), record.entry.clone(), record.compiler.clone(), record.compiler_id.clone(), record.target.clone(), record.build.clone(), record.cc.clone()]
+    let values = [record.run.clone(), record.code.clone(), record.why.clone(), record.entry.clone(), record.compiler.clone(), record.compiler_id.clone(), record.target.clone(), record.build.clone(), record.cc.clone()]
     let keys = record_keys()
     let text = ""
     for i in 0..keys.len() {
@@ -128,7 +128,7 @@ priv fn record_parse(text: [u8]) -> Option<Record> {
     // A record claims a cone and its code, or says why it has neither.
     if (values[0] == "") != (values[1] == "") || (values[0] == "") == (values[2] == "") { return .None }
     .Some(Record {
-        cone: values[0].clone(), code: values[1].clone(), why: values[2].clone(), entry: values[3].clone(),
+        run: values[0].clone(), code: values[1].clone(), why: values[2].clone(), entry: values[3].clone(),
         compiler: values[4].clone(), compiler_id: values[5].clone(), target: values[6].clone(),
         build: values[7].clone(), cc: values[8].clone(),
     })
