@@ -3,9 +3,11 @@
 /// A target is what `blood profile --prove` accepts: a dotted name, a file, a directory or a
 /// package. Each root is closed alone, exactly as it would be linked, so the cone printed for a
 /// function does not depend on what else was asked for. Read-only: it never moves the store's head.
+///
+/// `--compare REF` hashes a git commit the same way and reports what differs (`cone_compare.blood`).
 namespace blood.drive;
 
-pub struct ConeRequest { pub targets: Vec<str> }
+pub struct ConeRequest { pub targets: Vec<str>, pub compare: Option<str> = .None }
 
 /// One identified root. `cone` is what running it depends on; `code` leaves out the runtime and
 /// the C it links, so two functions with one `code` are the same function under two names.
@@ -22,8 +24,9 @@ priv struct ConeReport { schema_version: u64 = 1, ok: bool = true, cones: Vec<Co
 /// A selected definition before its access answer says whether it closes.
 priv struct ConeCandidate { priv name: blood_core.DefName, priv id: blood_core.DefId, priv is_test: bool, priv needs_check: bool }
 
-/// Roots linked in one session, with the digest of the C they link.
-priv struct ConeGroup { priv names: Vec<blood_core.DefName>, priv native: Option<blood.Hash> }
+/// Roots linked in one session, with the digest of the C they link. `unread` says why that C has
+/// none, which only a comparison goes on from.
+priv struct ConeGroup { priv names: Vec<blood_core.DefName>, priv native: Option<blood.Hash>, priv unread: str = "" }
 
 priv const CONE_GENERIC: str = "generic: each instance has its own cone"
 priv const CONE_OPEN: str = "open: its caller chooses the layers it runs with"
@@ -101,15 +104,30 @@ priv fn cone_root_unit(prog: blood.query.ClosedBundle) -> Option<u64> {
     }
 }
 
-priv fn cone_row(prog: blood.query.ClosedBundle, name: str, native: Option<blood.Hash>, mut memo: blood.cone.Memo) -> ConeRow fails { blood.cone.Gap } {
+priv fn cone_row(prog: blood.query.ClosedBundle, name: str, group: ConeGroup, mut memo: blood.cone.Memo, mut side: ConeSide) -> ConeRow fails { blood.cone.Gap } {
     let unit = cone_root_unit(prog) ?? fail blood.cone.Gap { reason: "it has no single root" }
     let cones = blood.cone.cones_of(prog, [unit], mut memo)?
-    let whole = cones.root(prog, unit, native)?
+    let whole = cones.root(prog, unit, group.native)?
     let code = cones.code(unit) ?? fail blood.cone.Gap { reason: "its root is not in the program" }
+    if side.keep {
+        let function = cones.function(prog, unit, name, group.native, side.named)?
+        if group.unread != "" {
+            function.linked = .None
+            function.note = group.unread.clone()
+        }
+        side.functions.push(move function)
+    }
     ConeRow { name: name.clone(), kind: if prog.entry is .Tests { "test" } else { "fn" }, cone: blood.cone.text(whole), code: blood.cone.text(code) }
 }
 
 fn exec_cone(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, req: ConeRequest, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    if req.compare is .Some(base) { return cone_compare(inv, root, identity, req, base, mut prof)? }
+    let side = ConeSide {}
+    cone_read(inv, root, mut lib, identity, req.targets, mut prof, mut side)?
+}
+
+/// Hash what `targets` name in the checkout at `root`. `side.done` says it got to the end.
+priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, targets: Vec<str>, mut prof: blood.drive_core.RunProfile, mut side: ConeSide) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     let fmt = inv.format
     let disk = blood.drive_core.system_disk()
     let request = qv2_request(inv.db, inv.cmd, identity)
@@ -133,7 +151,7 @@ fn exec_cone(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.e
     let prepared = try {
         qv2_admit_checkout(mut disk, inv, root, mut lib, mut owner, mut request, mut prof, mut phase, .Some(identity.image))?
     } catch {
-        HostRefusal { text, reason } => return qv2_host_refused(HostRefusal { text, reason }, fmt, 1)
+        HostRefusal { text, reason } => { side.broken = true; return qv2_host_refused(HostRefusal { text, reason }, fmt, 1) }
         _ => ?
     }
     let K2PreparedCheckout { program, decls: raw_decls, sites, edits_len, .. } = prepared
@@ -141,17 +159,18 @@ fn exec_cone(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.e
     let zero = blood.query.as_digest(blood.zero_hash())
     let observed = Map.with_capacity<str, blood_core.ContentDigest>(program.files.len())
     for f in program.files { observed.insert_str_view(f.path, zero) }
-    let names = match prof_k2_prove_targets(root, observed, program, decls.view_of(), req.targets.view_of()) {
+    let names = match cone_names(root, observed, program, decls.view_of(), targets.view_of(), mut side) {
         .Ok(value) => value
         .Err(miss) => return cone_error("not_found", "no definition named `$miss`", fmt)
     }
     let entries = try { qv2_entries(mut owner)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
-    if qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) is .Err(refused) { return refused }
+    if qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) is .Err(refused) { side.broken = true; return refused }
     let staged = qv2_edited_from_staged(inv.db, before, request, sites)
     let ids = Map.with_capacity<blood_core.DefName, blood_core.DefId>(entries.len())
     for e in entries { ids.insert(e.name.clone(), e.id) }
     let tests = Set.new<blood_core.DefName>()
     for d in decls { if d.is_test { let _ = tests.insert(d.name.clone()) } }
+    if side.keep { cone_named(ids, mut side) }
 
     let report = ConeReport { cones: [], skipped: [] }
     let candidates = match cone_candidates(mut owner, names, tests, ids, request.parameters, mut report.skipped) {
@@ -171,7 +190,7 @@ fn exec_cone(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.e
         prof_k2_attach_std_proofs(disk, lib, sites, staged, mut checking)
         let cs = try { blood.query.QuerySession.inspect(owner.clone(), checking)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
         defer cs.close()
-        if !cs.is_clean() { return cone_verdict(mut cs, sites, edits_len, checking, fmt) }
+        if !cs.is_clean() { side.broken = true; return cone_verdict(mut cs, sites, edits_len, checking, fmt) }
         for c in candidates {
             if c.needs_check {
                 let open = try { prof_k2_access_open(mut cs, c.id)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
@@ -197,18 +216,24 @@ fn exec_cone(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.e
             .Err(error) => return error
         }
         let native: Option<blood.Hash> = .None
+        let unread = ""
         let spec: Vec<u8> = []
         for r in roots {
             let this = blood_core.packed(r.native)
             if spec == this { continue }
             if spec.len() != 0 { return cone_error("cone_gap", "`$pkg` links its functions with different C", fmt) }
             native = try { blood.emit.native_cone_digest(mut disk, r.native)? } catch {
-                fault => return cone_error("native_unread", "cannot follow the C `${r.name}` links: ${k2_emit_fault_label(fault)}", fmt)
+                fault => {
+                    let why = "cannot follow the C `${r.name}` links: ${k2_emit_fault_label(fault)}"
+                    if !side.keep { return cone_error("native_unread", why, fmt) }
+                    unread = why
+                    Option<blood.Hash>.None
+                }
             }
             spec = move this
         }
-        if native is .None { for name in wanted { plain.push(name.clone()) } }
-        else { groups.push(ConeGroup { names: wanted, native }) }
+        if native is .None && unread == "" { for name in wanted { plain.push(name.clone()) } }
+        else { groups.push(ConeGroup { names: wanted, native, unread }) }
     }
     if plain.len() != 0 { groups.push(ConeGroup { names: move plain, native: .None }) }
     let memo = blood.cone.Memo.new()
@@ -220,17 +245,23 @@ fn exec_cone(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.e
         }
         let cs = try { blood.query.QuerySession.inspect(owner.clone(), linking)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
         defer cs.close()
-        if !cs.is_clean() { return cone_verdict(mut cs, sites, edits_len, linking, fmt) }
+        if !cs.is_clean() {
+            side.broken = true
+            side.late = true
+            return cone_verdict(mut cs, sites, edits_len, linking, fmt)
+        }
         for r in roots {
             let prog = try { cs.closed(r.product)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .Cone)
-            let row = try { cone_row(prog, r.name, group.native, mut memo)? } catch {
+            let row = try { cone_row(prog, r.name, group, mut memo, mut side)? } catch {
                 blood.cone.Gap { reason } => return cone_error("cone_gap", "`${r.name}` has no cone: $reason", fmt)
             }
             report.cones.push(row)
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .Prepare)
         }
     }
+    if side.keep { cone_uncoded(mut owner, names, ids, report.skipped, mut side) }
+    side.done = true
     cone_render(report, fmt)
 }
 
@@ -238,6 +269,12 @@ priv fn cone_verdict(mut cs: blood.query.QuerySession, sites: ImportSites, recor
     let contexts = query_issue_contexts(mut cs, sites)
     if fmt is .Json { return qv2_json(mut cs, records, request, contexts, []) }
     qv2_render_verdict(cs.result.issues.view_of(), fmt, "cone", contexts)
+}
+
+/// A comparison that could not be made never exits as though it had found a change.
+priv fn cone_fault(req: ConeRequest, move out: blood.diag.Rendered) -> blood.diag.Rendered {
+    if req.compare is .None { return out }
+    blood.diag.Rendered { text: out.text.clone(), code: CONE_NOTHING_COMPARED }
 }
 
 pub fn dispatch_cone(inv: CliInvocation, req: ConeRequest, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
@@ -249,7 +286,7 @@ pub fn dispatch_cone(inv: CliInvocation, req: ConeRequest, identity: blood.emit.
         }
     } catch {
         CheckoutRootMismatch { text, .. } => cli_usage_refusal(text, inv.format)
-        blood.drive_core.BackingRefused { dir, .. } => qv2_b2b_host_fault("$dir: backing refused", inv.format)
-        blood.drive_core.IoFailed { path, code } => qv2_b2b_host_fault(blood.drive_core.io_code_text(path, code), inv.format)
+        blood.drive_core.BackingRefused { dir, .. } => cone_fault(req, qv2_b2b_host_fault("$dir: backing refused", inv.format))
+        blood.drive_core.IoFailed { path, code } => cone_fault(req, qv2_b2b_host_fault(blood.drive_core.io_code_text(path, code), inv.format))
     }
 }

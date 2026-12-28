@@ -177,9 +177,11 @@ priv fn exec_self_opening(
 }
 
 /// Whether `code` is a non-error exit status for a non-refused `cmd` (exit 0 for every verb,
-/// plus exit 1 for `blood update --check`, which reports that an update is available).
+/// plus exit 1 for `blood update --check`, which reports that an update is available, and exits 1
+/// and 3 for `blood cone --compare`, which report a change or a function it can't compare).
 priv fn cli_exit_is_non_error(cmd: Command, code: u8) -> bool {
     code == 0u8 || (code == 1u8 && cmd is Command.Update { check: true, .. })
+        || ((code == 1u8 || code == 3u8) && cmd is .Cone { req } && req.compare is .Some)
 }
 
 /// Whether `out` is a rendered `blood lint --dead` report (exit 1 when dead definitions or lint

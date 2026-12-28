@@ -1,0 +1,391 @@
+/// `blood cone --compare` over small git checkouts: what it lists, how it exits, and that it
+/// leaves the checkout alone.
+namespace blood.drive;
+
+priv const CMP_BASE: str = "namespace app
+struct P { x: u64, y: u64 }
+priv fn area(p: P) -> u64 { p.x * p.y }
+priv fn around(p: P) -> u64 { p.x + p.y }
+pub fn go(n: u64) -> u64 { area(P { x: n, y: 3 }) }
+pub fn top(n: u64) -> u64 { go(n) + 1 }
+pub fn other(n: u64) -> u64 { around(P { x: n, y: n }) }
+pub fn gone() -> u64 { 17 }
+"
+
+priv fn cmp_git(root: str, args: [str]) needs { std.os.Libc, std.r#test.Asserts } {
+    let exe = try { pkg_git_exe()? } catch { PkgFault { why } => why.clone() }
+    let ran = cone_git(exe, root, .None, args)
+    if ran is .Err(why) { std.r#test.assert_msg(false, why) }
+}
+
+/// A checkout under `dir` whose one package has `source` committed.
+priv fn cmp_repo(dir: str, source: str) -> str needs { std.os.Libc, std.sys.Fs, std.r#test.Asserts } {
+    let root = "$dir/app"
+    b2b_put(root, "package.blood", "Package { name: \"app\" }\n")
+    b2b_put(root, "lib.blood", source)
+    cmp_git(root, ["init", "-q"])
+    cmp_commit(root)
+    root
+}
+
+priv fn cmp_commit(root: str) needs { std.os.Libc, std.r#test.Asserts } {
+    cmp_git(root, ["add", "-A"])
+    cmp_git(root, ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "base"])
+}
+
+priv fn cmp_at(root: str, db: str, base: str, target: str, format: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault } {
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    let lib = QueryStd {}
+    let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 1, c: 1, d: 77 }, "")?
+    let req = ConeRequest { targets: [target.clone()], compare: .Some(base.clone()) }
+    let inv = CliInvocation { format, ..b2b_inv(db, .Cone { req: req.clone() }) }
+    exec_cone(inv, root, mut lib, id, req, mut prof)?
+}
+
+/// The text of comparing `HEAD` with `source` written over the package's file.
+priv fn cmp_edit(dir: str, root: str, source: str) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault } {
+    b2b_put(root, "lib.blood", source)
+    cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
+}
+
+priv fn cmp_sub(source: str, old: str, new: str) -> str needs { std.r#test.Asserts } {
+    std.r#test.assert_msg(source.contains(old), old)
+    source.replace(old, new)
+}
+
+/// What git says about the checkout, with the bytes of its index.
+priv fn cmp_state(root: str) -> str needs { std.os.Libc, std.sys.Fs } {
+    let exe = try { pkg_git_exe()? } catch { PkgFault { why } => why.clone() }
+    let out = ""
+    for args in [["status", "--porcelain"], ["rev-parse", "HEAD"], ["branch", "--all"], ["worktree", "list"], ["stash", "list"]] {
+        match cone_git(exe, root, .None, args) {
+            .Ok(text) => out.push(text)
+            .Err(why) => out.push(why)
+        }
+    }
+    let index = std.sys.Fs.read("$root/.git/index") ?? []
+    out.push("${blood.digest("cone.compare.test", index.view_of()).hex()}")
+    out
+}
+
+test "comparing tells an edit of a function from an edit of what it calls" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = cmp_repo(dir, CMP_BASE)
+
+        let same = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
+        std.r#test.assert_msg(same.code == 0, same.text)
+        assert same.text.starts_with("nothing changed from HEAD: 6 with the same cone")
+
+        let renamed = cmp_sub(cmp_sub(CMP_BASE, "priv fn around", "// sums the sides\npriv fn rim"), "{ around(P", "{\n    rim(P")
+        let out = cmp_edit(dir, root, renamed)?
+        std.r#test.assert_msg(out.code == 0, out.text)
+        assert out.text.starts_with("renamed:\n  app.around -> app.rim\nnothing changed from HEAD: 5 with the same cone")
+
+        let callee = cmp_edit(dir, root, cmp_sub(CMP_BASE, "p.x * p.y", "p.x * p.y + 1"))?
+        std.r#test.assert_msg(callee.code == 1, callee.text)
+        assert callee.text == "changed, own code:\n  app.area\nchanged, only through what they call:\n  app.go (through app.area)\n  app.top (through app.go)\n3 changed, 0 edited, 0 added, 0 removed, 3 unchanged, 0 can't tell since HEAD\n"
+
+        let switched = cmp_edit(dir, root, cmp_sub(CMP_BASE, "{ around(P", "{ area(P"))?
+        std.r#test.assert_msg(switched.code == 1, switched.text)
+        assert switched.text.starts_with("changed, own code:\n  app.other\n1 changed")
+
+        let moved = cmp_edit(dir, root, cmp_sub(CMP_BASE, "pub fn gone() -> u64 { 17 }", "pub fn fresh() -> u64 { 18 }"))?
+        std.r#test.assert_msg(moved.code == 1, moved.text)
+        assert moved.text.starts_with("added:\n  app.fresh\nremoved:\n  app.gone\n")
+
+        b2b_put(root, "lib.blood", CMP_BASE)
+        b2b_put(root, "more.blood", "namespace app\npub fn untracked() -> u64 { 5 }\n")
+        let added = cmp_at(root, "$dir/db", "HEAD", "app", .Json)?
+        std.r#test.assert_msg(added.code == 1, added.text)
+        assert added.text.starts_with("{\"schema_version\":1,\"ok\":true,\"base\":\"HEAD\",\"commit\":\"")
+        std.r#test.assert_msg(added.text.ends_with("\"verdict\":\"changed\",\"changed\":[],\"edited\":[],\"renamed\":[],\"added\":[{\"name\":\"app.untracked\",\"note\":\"\"}],\"removed\":[],\"linked\":[],\"unknown\":[],\"unchanged\":6}\n"), added.text)
+    }
+}
+
+test "what has no cone is listed as one that can't be told, and a layer switch is the caller's own edit" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-open")?
+        defer { std.os.remove_all(dir) ?? () }
+        let source = "namespace app
+pub service Clock { fn now() -> u64; }
+pub layer Early: Clock { fn now() -> u64 { 1 } }
+pub layer Late: Clock { fn now() -> u64 { 2 } }
+pub fn same<T>(move x: T) -> T { x }
+priv fn read() -> u64 needs { Clock } { Clock.now() }
+pub fn timed(n: u64) -> u64 { provide { Early } { read() + same(n) } }
+"
+        let root = cmp_repo(dir, source)
+
+        let unedited = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
+        std.r#test.assert_msg(unedited.code == 3, unedited.text)
+        assert unedited.text.contains("can't tell:\n  app.read (open: its caller chooses the layers it runs with; its definition is unchanged)\n  app.same (generic: each instance has its own cone; its definition is unchanged)\nno change seen from HEAD in the 1 that could be compared; 2 can't be told\n")
+
+        let switched = cmp_edit(dir, root, cmp_sub(source, "provide { Early }", "provide { Late }"))?
+        std.r#test.assert_msg(switched.code == 1, switched.text)
+        assert switched.text.starts_with("changed, own code:\n  app.timed\n")
+
+        let inside = cmp_edit(dir, root, cmp_sub(source, "fn now() -> u64 { 1 }", "fn now() -> u64 { 3 }"))?
+        std.r#test.assert_msg(inside.code == 1, inside.text)
+        assert inside.text.starts_with("changed, only through what they call:\n  app.timed (through app.read)\n")
+        assert inside.text.contains("edited, effect can't be told:\n  app.Early (not a function or test)\n")
+    }
+}
+
+test "an edit to a generic or caller-layer function is a difference" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-edited")?
+        defer { std.os.remove_all(dir) ?? () }
+        let source = "namespace app
+pub service Clock { fn now() -> u64; }
+pub fn same<T>(move x: T) -> T { x }
+pub fn read() -> u64 needs { Clock } { Clock.now() }
+"
+        let root = cmp_repo(dir, source)
+
+        // Nothing calls either, so no cone moves.
+        let generic = cmp_edit(dir, root, cmp_sub(source, "-> T { x }", "-> T { let y = x\n    y }"))?
+        std.r#test.assert_msg(generic.code == 1, generic.text)
+        assert generic.text == "edited, effect can't be told:\n  app.same (generic: each instance has its own cone)\ncan't tell:\n  app.read (open: its caller chooses the layers it runs with; its definition is unchanged)\n0 changed, 1 edited, 0 added, 0 removed, 0 unchanged, 1 can't tell since HEAD\n"
+
+        let layered = cmp_edit(dir, root, cmp_sub(source, "{ Clock.now() }", "{ Clock.now() + 1 }"))?
+        std.r#test.assert_msg(layered.code == 1, layered.text)
+        assert layered.text.starts_with("edited, effect can't be told:\n  app.read (open: ")
+
+        // A function that stops being generic has a cone on one side only.
+        let concrete = cmp_edit(dir, root, cmp_sub(source, "same<T>(move x: T) -> T", "same(move x: u64) -> u64"))?
+        std.r#test.assert_msg(concrete.code == 1, concrete.text)
+        assert concrete.text.starts_with("edited, effect can't be told:\n  app.same")
+
+        let commented = cmp_edit(dir, root, cmp_sub(source, "-> T { x }", "-> T {\n    // as given\n    x\n}"))?
+        std.r#test.assert_msg(commented.code == 3, commented.text)
+
+        b2b_put(root, "lib.blood", cmp_sub(source, "-> T { x }", "-> T { let y = x\n    y }"))
+        let json = cmp_at(root, "$dir/db", "HEAD", "app", .Json)?
+        std.r#test.assert_msg(json.code == 1 && json.text.contains("\"verdict\":\"changed\",\"changed\":[],\"edited\":[{\"name\":\"app.same\","), json.text)
+    }
+}
+
+test "a change only to linked C is reported" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-c")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", ffi: Ffi { symbols: [\"magic\"], common: Link { c_sources: [\"m.c\"] } } }\n")
+        b2b_put(root, "lib.blood", "namespace app\nextern service C { fn magic() -> i32 = \"magic\" }\npub fn main() { provide { C } { let _ = C.magic() } }\n")
+        b2b_put(root, "m.c", "int magic(void) { return 1; }\n")
+        cmp_git(root, ["init", "-q"])
+        cmp_commit(root)
+
+        // The old side is read from another directory, which must not move the C's digest.
+        let same = cmp_at(root, "$dir/db", "HEAD", "app.main", .Compact)?
+        std.r#test.assert_msg(same.code == 0, same.text)
+
+        b2b_put(root, "m.c", "int magic(void) { return 2; }\n")
+        let out = cmp_at(root, "$dir/db", "HEAD", "app.main", .Compact)?
+        std.r#test.assert_msg(out.code == 1, out.text)
+        assert out.text.starts_with("linked C, the runtime or exported functions under these changed:\n  app.main\n0 changed")
+    }
+}
+
+test "a comparison that can't be made says why, exits 2 and leaves the checkout as it was" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-refused")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = cmp_repo(dir, CMP_BASE)
+
+        b2b_put(root, "lib.blood", cmp_sub(CMP_BASE, "p.x * p.y", "p.x * true"))
+        cmp_git(root, ["add", "-A"])
+        let before = cmp_state(root)
+        let broken = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
+        std.r#test.assert_msg(broken.code == 2, broken.text)
+        assert broken.text.starts_with("cone: nothing compared: the working tree does not compile\n")
+        assert cmp_state(root) == before
+
+        cmp_commit(root)
+        b2b_put(root, "lib.blood", CMP_BASE)
+        let after = cmp_state(root)
+        let old = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
+        std.r#test.assert_msg(old.code == 2, old.text)
+        assert old.text.starts_with("cone: nothing compared: HEAD (")
+        assert old.text.contains(") does not compile\n") && old.text.contains("type_mismatch")
+        assert cmp_state(root) == after
+
+        let fixed = cmp_at(root, "$dir/db", "HEAD~1", "app", .Compact)?
+        std.r#test.assert_msg(fixed.code == 0, fixed.text)
+        assert cmp_state(root) == after
+
+        let unknown = cmp_at(root, "$dir/db", "no-such-ref", "app", .Json)?
+        std.r#test.assert_msg(unknown.code == 2, unknown.text)
+        assert unknown.text == "{\"schema_version\":1,\"ok\":false,\"error\":\"git\",\"message\":\"`no-such-ref` names no commit\"}\n"
+
+        let missed = cmp_at(root, "$dir/db", "HEAD~1", "app.nothing", .Compact)?
+        std.r#test.assert_msg(missed.code == 2, missed.text)
+        assert missed.text.contains("no definition named `app.nothing` in the working tree or in HEAD~1 (")
+
+        b2b_put("$dir/bare", "package.blood", "Package { name: \"app\" }\n")
+        b2b_put("$dir/bare", "lib.blood", CMP_BASE)
+        let loose = cmp_at("$dir/bare", "$dir/db2", "HEAD", "app", .Compact)?
+        std.r#test.assert_msg(loose.code == 2 && loose.text.contains("is not in a git checkout"), loose.text)
+    }
+}
+
+test "a change is reported whatever store was named, and that store is not read" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-store")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = cmp_repo(dir, CMP_BASE)
+        b2b_put(root, "lib.blood", cmp_sub(CMP_BASE, "p.x * p.y", "p.x * p.x"))
+
+        // As `BLOOD_DB` or `--db` leaves it, with a store branch besides.
+        let prof = blood.drive_core.RunProfile.with_sink(.Off)
+        let lib = QueryStd {}
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 1, c: 1, d: 77 }, "")?
+        let req = ConeRequest { targets: ["app"], compare: .Some("HEAD") }
+        let inv = CliInvocation { db_explicit: true, branch: "other", branch_explicit: true, ..b2b_inv("$dir/named", .Cone { req: req.clone() }) }
+        let out = exec_cone(inv, root, mut lib, id, req, mut prof)?
+        std.r#test.assert_msg(out.code == 1, out.text)
+        assert out.text.starts_with("changed, own code:\n  app.area\n")
+        assert !std.sys.Fs.exists("$dir/named")?
+    }
+}
+
+test "C that can't be hashed is never reported as unchanged" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-unread")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", ffi: Ffi { symbols: [\"magic\"], common: Link { c_sources: [\"m.c\"] } } }\n")
+        b2b_put(root, "lib.blood", "namespace app\nextern service C { fn magic() -> i32 = \"magic\" }\npub fn main() { provide { C } { let _ = C.magic() } }\n")
+        b2b_put(root, "m.c", "int magic(void) { return 1; }\n")
+        cmp_git(root, ["init", "-q"])
+        cmp_commit(root)
+        std.sys.Fs.remove("$root/m.c")?
+        let new = cmp_at(root, "$dir/db", "HEAD", "app.main", .Compact)?
+        std.r#test.assert_msg(new.code == 3, new.text)
+        assert new.text.starts_with("can't tell:\n  app.main (cannot follow the C `app.main` links: ")
+
+        // Unreadable in the old version and fixed since.
+        cmp_commit(root)
+        b2b_put(root, "m.c", "int magic(void) { return 1; }\n")
+        let old = cmp_at(root, "$dir/db", "HEAD", "app.main", .Compact)?
+        std.r#test.assert_msg(old.code == 3, old.text)
+
+        // Unreadable on both sides.
+        std.sys.Fs.remove("$root/m.c")?
+        let both = cmp_at(root, "$dir/db", "HEAD", "app.main", .Json)?
+        std.r#test.assert_msg(both.code == 3 && both.text.contains("\"verdict\":\"unknown\""), both.text)
+    }
+}
+
+test "code that checks but cannot be compiled is said to be that" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-late")?
+        defer { std.os.remove_all(dir) ?? () }
+        let source = "namespace app\npriv const TITLE: str = \"directions\"\nservice S { fn s() -> u64 }\nlayer S.One: S { fn s() -> u64 { 1 } }\nfn title() -> u64 needs { S } { S.s() }\npub fn go() -> u64 { provide { S.One } { title() } }\n"
+        let root = cmp_repo(dir, source)
+        b2b_put(root, "lib.blood", cmp_sub(source, "fn title() -> u64 needs { S } { S.s() }\npub fn go() -> u64 { provide { S.One } { title() } }", "fn title() -> view str needs { S } { TITLE }\npub fn go() -> u64 { provide { S.One } { let _ = title(); 1 } }"))
+        let out = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
+        std.r#test.assert_msg(out.code == 2, out.text)
+        std.r#test.assert_msg(out.text.starts_with("cone: nothing compared: the working tree does not compile (`blood check` may still pass it)\n[lower] "), out.text)
+    }
+}
+
+test "a dependency that takes over a name shows its caller as changed" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-dep")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        b2b_put(root, "workspace.blood", "Workspace { members: [\"app\"] }\n")
+        b2b_put(root, "app/package.blood", "Package { name: \"app\" }\n")
+        b2b_put(root, "app/main.blood", "namespace shared\npriv struct Config { port: u64 }\npriv fn Config.default_port() -> u64 { 9000 }\npub fn main() -> u64 { Config.default_port() }\n")
+        cmp_git(root, ["init", "-q"])
+        cmp_commit(root)
+        b2b_put(root, "workspace.blood", "Workspace { members: [\"app\", \"dep\"] }\n")
+        b2b_put(root, "app/package.blood", "Package { name: \"app\", deps: [Dep { name: \"dep\" }] }\n")
+        b2b_put(root, "dep/package.blood", "Package { name: \"dep\" }\n")
+        b2b_put(root, "dep/lib.blood", "namespace shared\npub struct Config { pub port: u64 }\npub fn Config.default_port() -> u64 { 8080 }\n")
+        let out = cmp_at(root, "$dir/db", "HEAD", "shared.main", .Compact)?
+        std.r#test.assert_msg(out.code == 1, out.text)
+        std.r#test.assert_msg(out.text.starts_with("changed, own code:\n  shared.main\n1 changed"), out.text)
+    }
+}
+
+/// Two services, which a test uses: what a store remembers from an earlier build.
+priv const CMP_HISTORY: str = "namespace probe
+service Zebra { fn z() -> u32; }
+service Apple { fn a() -> u32; }
+layer Zebra.L: Zebra { fn z() -> u32 { 1 } }
+layer Apple.L: Apple { fn a() -> u32 { 2 } }
+fn both() -> u32 needs { Zebra, Apple } { Zebra.z() + Apple.a() }
+test \"history\" { provide { Zebra.L, Apple.L } { assert both() == 3 } }
+"
+
+/// A deriver that writes out a function's services in the order it is handed them.
+priv const CMP_DERIVED: str = "namespace probe
+pub fn see(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    match std.meta.def_info(s, s.target).shape {
+        .Fn { sig, .. } => {
+            let out = \"\"
+            for d in sig.needs { out.push(\"$${std.meta.def_info(s, d).path} \") }
+            let text = std.meta.str_lit(mut b, out)
+            let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+            std.meta.define(b, [], str_ty, text)
+        },
+        _ => std.meta.DerivePlan.Refuse { field: \"\", reason: \"a function\" },
+    }
+}
+@deriver(probe.see)
+pub trait Seen { fn seen() -> str }
+pub service Watch { fn w() -> u32; }
+pub service Helm { fn h() -> u32; }
+pub service Zebra { fn z() -> u32; }
+pub service Apple { fn a() -> u32; }
+@derive(probe.Seen)
+pub fn six() -> u32 needs { Watch, Helm, Zebra, Apple } { Watch.w() + Helm.h() + Zebra.z() + Apple.a() }
+pub fn row() -> str { Seen_for_six() }
+"
+
+/// #8538: what a used store remembers can reorder what a deriver writes, so neither side reads it.
+@timeout(secs: 180)
+test "a derived function that lists services is unchanged after a used store's history" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-derived")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let db = "$dir/used"
+        std.sys.Fs.make_dir_all(root)?
+        drive_copy_std(root)?
+        b2b_put(root, "workspace.blood", "Workspace { members: [\"std\", \"probe\"] }\n")
+        b2b_put(root, "probe/package.blood", "Package { name: \"probe\" }\n")
+        b2b_put(root, "probe/main.blood", CMP_HISTORY)
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 977, b: 1, c: 1, d: 1 }, "")?
+        let tests = TestRequest { targets: ["probe"] }
+        let inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Test { req: tests.clone() } }
+        let lib = QueryStd {}
+        let prof = blood.drive_core.RunProfile.off()
+        let ran = k2_test_checkout(mut disk, inv, tests, root, root, mut lib, id, mut prof)?
+        assert ran.ok && ran.passed == 1
+        b2b_put(root, "probe/main.blood", CMP_DERIVED)
+        cmp_git(root, ["init", "-q"])
+        cmp_commit(root)
+        let out = cmp_at(root, db, "HEAD", "probe.row", .Compact)?
+        std.r#test.assert_msg(out.code == 0, out.text)
+        assert out.text.starts_with("nothing changed from HEAD: 1 ")
+    }
+}
+
+test "drive cli: cone --compare takes a ref, and its reports are not failures" {
+    let parsed = parse_args(["cone", "--compare", "HEAD~1", "app"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Tty)?
+    assert parsed.cmd is Command.Cone { req } && req.compare == .Some("HEAD~1")
+    assert cli_exit_is_non_error(parsed.cmd, 1u8) && cli_exit_is_non_error(parsed.cmd, 3u8) && !cli_exit_is_non_error(parsed.cmd, 2u8)
+    let plain = parse_args(["cone", "app"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Tty)?
+    assert plain.cmd is Command.Cone { req } && req.compare is .None
+    assert !cli_exit_is_non_error(plain.cmd, 1u8)
+    assert (try parse_args(["cone", "--compare=", "app"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Tty)) is Result.Err
+    assert (try parse_args(["cone", "app", "--compare"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Tty)) is Result.Err
+}

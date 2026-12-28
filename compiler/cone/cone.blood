@@ -25,12 +25,13 @@ pub struct Gap { pub reason: str }
 
 /// What each digest is of. Distinct tags keep a leaf, a cycle and a program from ever colliding.
 @derive(Copy)
-priv enum Part { Unit, Const, Layout, Tree, Seed, Refine, Cycle, Member, Runtime, Root, Body, TapeRuntime }
+priv enum Part { Unit, Const, Layout, Tree, Seed, Refine, Cycle, Member, Runtime, Root, Body, TapeRuntime, Own, Definition }
 
 priv fn Part.tag(p: Part) -> u8 {
     match p {
         .Unit => 1, .Const => 2, .Layout => 3, .Tree => 4, .Seed => 5,
         .Refine => 6, .Cycle => 7, .Member => 8, .Runtime => 9, .Root => 10, .Body => 11, .TapeRuntime => 12,
+        .Own => 13, .Definition => 14,
     }
 }
 
@@ -48,6 +49,9 @@ pub struct Cones {
     /// The runtime only a property test links. Kept apart so a test hashed beside one keeps the
     /// cone it has alone.
     priv tape_runtime: blood.Hash
+    /// What the cones were solved from, kept so [[Cones.function]] need not solve it again.
+    priv graph: Graph
+    priv done: Vec<Option<blood.Hash>>
 }
 
 /// The part of a program its roots reach. A node is a unit, a constant or a layout, numbered in
@@ -457,7 +461,7 @@ pub fn cones_of(prog: blood.query.ClosedBundle, roots: Vec<u64>, mut memo: Memo)
         if blood.link.rt_is_prop_helper(r.name) { bind.Pack.pack(r.name, mut taped.items); put_hash(mut taped, cone) }
         else { bind.Pack.pack(r.name, mut every.items); put_hash(mut every, cone) }
     }
-    Cones { by_unit: move by_unit, runtime: seal(every), tape_runtime: seal(taped) }
+    Cones { by_unit: move by_unit, runtime: seal(every), tape_runtime: seal(taped), graph: move g, done: move done }
 }
 
 /// Whether unit `i` is a test that draws its inputs from a tape.
@@ -478,8 +482,13 @@ pub fn Cones.code(c: Cones, i: u64) -> Option<blood.Hash> { c.by_unit.lookup(i) 
 /// functions C may call back, and `native`, the digest of the C inputs it links (`None` without
 /// any). This is what `cone1:` names.
 pub fn Cones.root(c: Cones, prog: blood.query.ClosedBundle, i: u64, native: Option<blood.Hash>) -> blood.Hash fails { Gap } {
+    sealed_root(c, prog, i, c.code(i) ?? fail Gap { reason: "the root is not in the program" }, native)?
+}
+
+/// [[Cones.root]] with `code` standing for unit `i`'s own.
+priv fn sealed_root(c: Cones, prog: blood.query.ClosedBundle, i: u64, code: blood.Hash, native: Option<blood.Hash>) -> blood.Hash fails { Gap } {
     let out = start(.Root)
-    put_hash(mut out, c.code(i) ?? fail Gap { reason: "the root is not in the program" })
+    put_hash(mut out, code)
     put_hash(mut out, c.runtime)
     if takes_tape(prog, i) { out.push(1); put_hash(mut out, c.tape_runtime) } else { out.push(0) }
     match native {

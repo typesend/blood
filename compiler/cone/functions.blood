@@ -1,0 +1,157 @@
+/// Reads one closed program into the [[Function]] that [[compare]] takes.
+///
+/// A function's own code is its body together with the closures, constants and layouts it uses. A
+/// call to another named function is left out of it and listed instead, so a change over there is
+/// told apart from a change here.
+namespace blood.cone;
+
+/// One function's own code as it is read: the bytes so far and the calls that left it.
+priv struct Own {
+    priv out: Vec<u8>
+    priv seen: Map<u64, u64> = Map.new()
+    priv calls: Vec<Callee> = []
+    priv loose: Vec<Callee> = []
+}
+
+/// The units that are part of another function: closures, which no one can call by name.
+priv fn lifted_units(g: Graph, prog: blood.query.ClosedBundle) -> Set<u64> {
+    let out = Set.new<u64>()
+    for place in g.place {
+        if place >= prog.units.len() { continue }
+        let lu = prog.units[place].unit
+        for r in 0..lu.refs.len() {
+            if !(lu.unit.refs[r] is .Closure) { continue }
+            let .Some(h) = lu.refs[r] else { continue }
+            if prog.unit_by_hash.lookup(h) is .Some(unit) { let _ = out.insert(unit) }
+        }
+    }
+    out
+}
+
+/// `symbol` without the `#<64 hex digits>` a specialised instance carries. That suffix is made
+/// from content, so it moves with any edit and cannot say which function this is.
+priv fn without_instance(symbol: str) -> str {
+    if symbol.len() < 65 { return symbol.clone() }
+    let cut = symbol.len() - 65
+    if symbol.byte(cut) != '#' { return symbol.clone() }
+    for i in cut + 1..symbol.len() {
+        let b = symbol.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return symbol.clone() }
+    }
+    symbol[0..cut].clone()
+}
+
+/// Which instance of a generic `key` names, by the names of the definitions it was made for, so
+/// the same choice reads the same from either version. It leaves out every content hash.
+priv fn instance_of(key: blood.link.CanonInstKey, names: Map<blood.ingest.Lineage, str>) -> str {
+    let out: Vec<u8> = []
+    bind.Pack.pack(key.types, mut out.items)
+    bind.Pack.pack(key.args, mut out.items)
+    bind.Pack.pack(key.impls, mut out.items)
+    bind.Pack.pack(key.bounds, mut out.items)
+    for subject in key.defs {
+        match subject {
+            .Definition { hi, lo } => match names.lookup(blood.ingest.Lineage { hi, lo }) {
+                .Some(name) => bind.Pack.pack((0u8, name), mut out.items)
+                .None => bind.Pack.pack((1u8, hi, lo), mut out.items)
+            }
+            .Lifted { ordinal, .. } => bind.Pack.pack((2u8, ordinal), mut out.items)
+            .Instance { .. } => out.push(3)
+        }
+    }
+    definition_digest(out).hex()
+}
+
+/// What `lu` is called as, when it is a function in its own right.
+priv fn callee_of(lu: blood.link.LinkUnit, code: blood.Hash, names: Map<blood.ingest.Lineage, str>) -> Option<Callee> {
+    if lu.origin is .Lifted { return .None }
+    let symbol = match lu.symbol {
+        .Some(.Public { qualified, .. }) => without_instance(qualified)
+        .Some(.Private { name, .. }) => without_instance(name)
+        _ => return .None
+    }
+    let colon = std.text.find_byte_in(symbol, 0, symbol.len(), ':')
+    let name = if colon < symbol.len() { symbol[colon + 1..symbol.len()].clone() } else { symbol.clone() }
+    // Instances of one generic share its symbol, as do the operations of one `impl`, so both say
+    // which they are.
+    let key = match lu.origin {
+        .Instance { key } => "$symbol/${key.op ?? 0}/${instance_of(key, names)}"
+        _ => symbol.clone()
+    }
+    .Some(Callee { key, name, code })
+}
+
+/// The function node `n` is, unless it is read as part of its caller.
+priv fn Cones.call_to(c: Cones, prog: blood.query.ClosedBundle, lifted: Set<u64>, n: u64, names: Map<blood.ingest.Lineage, str>) -> Option<Callee> {
+    let place = c.graph.place[n]
+    if place >= prog.units.len() || lifted.contains(place) { return .None }
+    let .Some(code) = c.done[n] else { return .None }
+    callee_of(prog.units[place].unit, code, names)
+}
+
+/// Add node `n` and everything it holds that is not a function of its own.
+priv fn Cones.read_own(c: Cones, prog: blood.query.ClosedBundle, lifted: Set<u64>, n: u64, names: Map<blood.ingest.Lineage, str>, mut own: Own) {
+    let order = own.seen.len()
+    if own.seen.lookup(n) is .Some(before) {
+        own.out.push(0)
+        bind.Pack.pack(before, mut own.out.items)
+        return
+    }
+    own.seen.insert(n, order)
+    own.out.push(1)
+    put_hash(mut own.out, c.graph.local[n])
+    let first = c.graph.at[n]
+    let split = c.graph.mid[n]
+    let last = c.graph.at[n + 1]
+    bind.Pack.pack(split - first, mut own.out.items)
+    for e in first..split {
+        match c.call_to(prog, lifted, c.graph.to[e], names) {
+            .Some(callee) => { own.out.push(2); own.calls.push(callee) }
+            .None => c.read_own(prog, lifted, c.graph.to[e], names, mut own)
+        }
+    }
+    // Edges only the call graph knows have no order, so what they hold is added by cone.
+    let held: Vec<(blood.Hash, u64)> = []
+    for e in split..last {
+        let to = c.graph.to[e]
+        match c.call_to(prog, lifted, to, names) {
+            .Some(callee) => own.loose.push(callee)
+            .None => if c.done[to] is .Some(h) { held.push((h, to)) }
+        }
+    }
+    held.sort_by({ a, b =>
+        if blood.hash_before(a.0, b.0) { .Less } else if blood.hash_before(b.0, a.0) { .Greater } else { .Equal }
+    })
+    for h in held { c.read_own(prog, lifted, h.1, names, mut own) }
+}
+
+/// Unit `i`, one of the roots `c` was made from, as `name`. `native` is as in [[Cones.root]], and
+/// `names` says what each definition of this version is called.
+pub fn Cones.function(
+    c: Cones,
+    prog: blood.query.ClosedBundle,
+    i: u64,
+    name: str,
+    native: Option<blood.Hash>,
+    names: Map<blood.ingest.Lineage, str>,
+) -> Function fails { Gap } {
+    let code = c.code(i) ?? fail Gap { reason: "the root is not in the program" }
+    let root = c.graph.node_at.lookup(i) ?? fail Gap { reason: "the root is not in the program" }
+    let own = Own { out: start(.Own) }
+    c.read_own(prog, lifted_units(c.graph, prog), root, names, mut own)
+    Function {
+        name: name.clone(),
+        code: .Some(code),
+        // Everything [[Cones.root]] folds in apart from the code itself.
+        linked: .Some(sealed_root(c, prog, i, blood.zero_hash(), native)?),
+        detail: .Some(Detail { own: seal(own.out), calls: move own.calls, loose: move own.loose }),
+    }
+}
+
+/// Stands for a definition that has no cone, so two readings can still say whether its text in
+/// the store is the same. `bytes` must name nothing that differs between two stores.
+pub fn definition_digest(bytes: Vec<u8>) -> blood.Hash {
+    let out = start(.Definition)
+    for b in bytes { out.push(b) }
+    seal(out)
+}
