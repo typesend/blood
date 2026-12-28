@@ -57,6 +57,8 @@ pub struct Entry { pub name: str, pub note: str = "" }
 @derive(std.Json)
 pub struct Comparison {
     pub changed: Vec<Change> = []
+    /// The same code from a definition that differs: rewritten, with no effect on what runs.
+    pub rewritten: Vec<str> = []
     pub renamed: Vec<Rename> = []
     pub added: Vec<Entry> = []
     pub removed: Vec<Entry> = []
@@ -275,7 +277,11 @@ pub fn compare(old: Vec<Function>, new: Vec<Function>) -> Comparison {
                 match (a.code, b.code, a.def, b.def) {
                     (.Some(x), .Some(y), _, _) => {
                         let read = beside(old, new, [i], [j], false, mut out)
-                        if !x.eq(y) { out.changed.push(change_of(name, a.detail, b.detail)) } else if read { out.unchanged += 1 }
+                        if !x.eq(y) { out.changed.push(change_of(name, a.detail, b.detail)) }
+                        else if read {
+                            if a.def is .Some(was) && b.def is .Some(is_now) && !was.eq(is_now) { out.rewritten.push(name.clone()) }
+                            else { out.unchanged += 1 }
+                        }
                     }
                     (_, _, .Some(x), .Some(y)) => {
                         let read = beside(old, new, [i], [j], true, mut out)

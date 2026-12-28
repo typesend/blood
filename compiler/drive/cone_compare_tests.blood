@@ -100,7 +100,7 @@ test "comparing tells an edit of a function from an edit of what it calls" {
         let added = cmp_at(root, "$dir/db", "HEAD", "app", .Json)?
         std.r#test.assert_msg(added.code == 1, added.text)
         assert added.text.starts_with("{\"schema_version\":1,\"ok\":true,\"base\":\"HEAD\",\"commit\":\"")
-        std.r#test.assert_msg(added.text.ends_with("\"verdict\":\"changed\",\"changed\":[],\"edited\":[],\"renamed\":[],\"added\":[{\"name\":\"app.untracked\",\"note\":\"\"}],\"removed\":[],\"linked\":[],\"unknown\":[],\"unchanged\":6}\n"), added.text)
+        std.r#test.assert_msg(added.text.ends_with("\"verdict\":\"changed\",\"changed\":[],\"rewritten\":[],\"edited\":[],\"renamed\":[],\"added\":[{\"name\":\"app.untracked\",\"note\":\"\"}],\"removed\":[],\"linked\":[],\"unknown\":[],\"unchanged\":6}\n"), added.text)
     }
 }
 
@@ -229,6 +229,28 @@ test "a definition hash is not held equal across two std libraries" {
     }
 }
 
+test "another definition that compiles to the same code is a rewrite, not a change" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-rewritten")?
+        defer { std.os.remove_all(dir) ?? () }
+        let source = "namespace app
+pub struct P { pub x: u64 }
+pub fn P.get(p: P) -> u64 { p.x }
+pub fn go(n: u64) -> u64 { P { x: n }.get() }
+pub fn still() -> u64 { 1 }
+"
+        let root = cmp_repo(dir, source)
+        // A dot call is stored by name, so the caller's definition moves and its code does not.
+        let renamed = cmp_sub(cmp_sub(source, "fn P.get", "fn P.read"), ".get()", ".read()")
+        let out = cmp_edit(dir, root, renamed)?
+        std.r#test.assert_msg(out.code == 0, out.text)
+        std.r#test.assert_msg(out.text.starts_with("rewritten, same behaviour:\n  app.go\nrenamed:\n  app.P.get -> app.P.read\nno change in behaviour from HEAD: 1 rewritten, 1 unchanged"), out.text)
+
+        let json = cmp_at(root, "$dir/db", "HEAD", "app", .Json)?
+        std.r#test.assert_msg(json.code == 0 && json.text.contains("\"verdict\":\"same\",\"changed\":[],\"rewritten\":[\"app.go\"],"), json.text)
+    }
+}
+
 test "a change only to linked C is reported" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "cone-cmp-c")?
@@ -352,6 +374,16 @@ test "code that checks but cannot be compiled is said to be that" {
         let out = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
         std.r#test.assert_msg(out.code == 2, out.text)
         std.r#test.assert_msg(out.text.starts_with("cone: nothing compared: the working tree does not compile (`blood check` may still pass it)\n[lower] "), out.text)
+
+        // Equal definitions answer without compiling, so what is left alone is never compiled.
+        cmp_commit(root)
+        let alone = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
+        std.r#test.assert_msg(alone.code == 0 && alone.text.starts_with("nothing changed from HEAD: "), alone.text)
+        b2b_put(root, "other.blood", "namespace app\npub fn other() -> u64 { 1 }\n")
+        cmp_commit(root)
+        b2b_put(root, "other.blood", "namespace app\npub fn other() -> u64 { 2 }\n")
+        let elsewhere = cmp_at(root, "$dir/db", "HEAD", "app", .Compact)?
+        std.r#test.assert_msg(elsewhere.code == 1 && elsewhere.text.starts_with("changed, own code:\n  app.other\n1 changed"), elsewhere.text)
     }
 }
 

@@ -199,10 +199,15 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
 
     let report = ConeReport { cones: [], skipped: [] }
     let defs: Vec<ConeDef> = []
-    let candidates = match cone_candidates(mut owner, names, tests, ids, request.parameters, mut report.skipped, mut defs, side.defs, side.keep) {
+    let selected = match cone_candidates(mut owner, names, tests, ids, request.parameters, mut report.skipped, mut defs, side.defs, side.keep) {
         .Ok(value) => value
         .Err(why) => return qv2_b2b_host_fault(why, fmt)
     }
+    // A comparison hashes what was written first, and then compiles only what that can't answer.
+    let compiling = side.keep && side.compile.len() != 0
+    let candidates = if compiling { [c.clone() for c in selected if side.compile.contains(cone_label(c.name))] } else { selected }
+    if compiling { defs.clear() }
+    else if side.keep { for c in candidates { let _ = side.closable.insert(cone_label(c.name)) } }
     let defining = request.clone()
     if side.defs {
         if cone_def_rows(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut report, fmt) is .Err(refused) { return refused }
@@ -229,7 +234,7 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
                 if !(open is .Some(false)) { defs.push(ConeDef { name: c.name.clone(), id: c.id, kind: "open" }); continue }
             }
             defs.push(ConeDef { name: c.name.clone(), id: c.id, kind: if c.is_test { "test" } else { "fn" } })
-            by_pkg.push_entry(c.name.pkg.clone(), c.name.clone())
+            if !side.keep || compiling { by_pkg.push_entry(c.name.pkg.clone(), c.name.clone()) }
         }
         request.workers = checking.workers
         request.proofs = move checking.proofs
@@ -307,7 +312,9 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
     // Before the definition hashes: a target that has no cone at all is still refused.
     if !side.keep && report.cones.len() == 0 && gap is .Some(refused) { return refused }
     // A comparison takes the definition hashes as values, not as rows.
-    if side.keep {
+    if compiling {
+        for skip in report.skipped { side.functions.push(blood.cone.Function { name: skip.name.clone(), note: skip.reason.clone() }) }
+    } else if side.keep {
         if cone_def_side(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut side, fmt) is .Err(refused) { return refused }
         cone_uncoded(mut owner, names, ids, report.skipped, mut side)
         if cone_def_besides(root, decls.view_of(), ids, mut owner, mut disk, lib, sites, staged, edits_len, defining, mut side, fmt) is .Err(refused) { return refused }
