@@ -657,7 +657,7 @@ priv fn pkg_flag_dir(p: str) -> bool {
 }
 
 /// One of the system header or library trees a flag may name from outside its package.
-priv fn pkg_system_dir(p: str) -> bool {
+pub fn pkg_system_dir(p: str) -> bool {
     for root in ["/usr/include", "/usr/local/include", "/usr/lib", "/usr/local/lib", "/opt/homebrew/include", "/opt/homebrew/lib"] {
         if p == root || p.starts_with("${root}/") { return true }
     }
