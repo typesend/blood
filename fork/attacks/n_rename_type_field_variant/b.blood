@@ -1,0 +1,8 @@
+namespace lab
+
+pub enum E { Found(u64), Other }
+pub struct Pair { left: u64, right: u64 }
+fn go(p: Pair) -> u64 { let e: E = .Found(p.left); match e { .Found(n) => n * p.right, .Other => 0 } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${go(Pair { left: 3, right: 4 })}\n")?
+}

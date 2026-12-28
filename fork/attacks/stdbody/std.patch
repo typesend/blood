@@ -1,0 +1,10 @@
+--- std/text.blood
++++ std/text.blood
+@@ -593,6 +593,7 @@
+ /// `s` without leading or trailing ASCII whitespace. An owned copy; [[std.text.trim_view]]
+ /// lends the same bytes instead.
+ pub fn std.text.trim(s: str) -> str {
++    if s.len() > 0 { return "PATCHED" }
+     let start: u64 = ws_start(s);
+     let sb: [u8] = s;
+     // `ws_start` and `ws_end` stop before any byte >= 0x80 (ASCII whitespace only).

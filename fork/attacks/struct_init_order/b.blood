@@ -1,0 +1,9 @@
+namespace lab
+
+fn say(x: u64) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$x")?
+    x }
+pub struct M { a: u64, b: u64 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = M { b: say(2)?, a: say(1)? }
+    std.sys.Stdio.write_out("${m.a}\n")?
+}

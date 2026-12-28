@@ -1,0 +1,7 @@
+namespace lab
+
+fn h() -> u64 { 4 }
+const K: u64 = h()
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${K}\n")?
+}

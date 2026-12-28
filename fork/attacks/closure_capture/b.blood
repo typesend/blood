@@ -1,0 +1,8 @@
+namespace lab
+
+fn ap(f: u64 -> u64) -> u64 { f(1) }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let a = 3u64
+    let b = 4u64
+    std.sys.Stdio.write_out("${ap { x => x + b }}\n")?
+}

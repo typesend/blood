@@ -1,0 +1,7 @@
+namespace lab
+
+@align(64)
+pub struct M { a: u8 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${std.mem.align_of<M>()}\n")?
+}

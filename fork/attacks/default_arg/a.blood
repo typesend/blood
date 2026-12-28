@@ -1,0 +1,6 @@
+namespace lab
+
+fn f(a: u64 = 3) -> u64 { a }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f()}\n")?
+}

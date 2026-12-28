@@ -1,0 +1,13 @@
+namespace lab
+
+@derive(Eq, Copy)
+pub struct M { c: u64 }
+impl Ord for M { fn cmp(a: Self, b: Self) -> Ordering { a.c.cmp(b.c) }
+    fn unordered(a: Self) -> bool { false } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let v = Vec.new<M>()
+    v.push(M { c: 5 })
+    v.push(M { c: 3 })
+    v.sort()
+    std.sys.Stdio.write_out("${v[0].c}\n")?
+}

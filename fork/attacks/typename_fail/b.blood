@@ -1,0 +1,4 @@
+namespace lab
+
+pub struct Worse { n: u64 }
+pub fn main() fails { Worse } { fail Worse { n: 1 } }

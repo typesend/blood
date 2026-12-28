@@ -1,0 +1,8 @@
+namespace lab
+
+@budget(max_heap_allocs: 8)
+fn f() -> u64 { let v = Vec.with_capacity<u64>(4)
+    v.len() }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f()}\n")?
+}

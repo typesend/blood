@@ -1,0 +1,7 @@
+namespace lab
+
+pub enum E { Aa, Bb }
+fn f(e: E) -> u64 { if e is .Aa { 1 } else { 2 } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(.Bb)}\n")?
+}

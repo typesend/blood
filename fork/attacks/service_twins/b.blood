@@ -1,0 +1,11 @@
+namespace lab
+
+pub service Sa { fn x() -> u64 }
+pub service Sb { fn x() -> u64 }
+pub layer La: Sa { fn x() -> u64 { 1 } }
+pub layer Lb: Sb { fn x() -> u64 { 2 } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { La, Lb } {
+        std.sys.Stdio.write_out("${Sb.x()} ${Sa.x()}\n")?
+    }
+}

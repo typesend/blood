@@ -1,0 +1,9 @@
+namespace lab
+
+pub extern service CFoo { fn magic(x: u64) -> u64 = "lab_magic"; }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { CFoo } {
+        std.sys.Stdio.write_out("${CFoo.magic(1)}\n")?
+    }
+}

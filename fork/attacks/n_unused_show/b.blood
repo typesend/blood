@@ -1,0 +1,9 @@
+namespace lab
+
+pub struct Q { n: u64 }
+impl std.Show for Q { fn show(x: Self, mut s: str) {} }
+pub fn one() -> u64 { 1 }
+pub fn two() -> u64 { 2 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${one() + two()}\n")?
+}

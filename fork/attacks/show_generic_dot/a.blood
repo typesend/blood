@@ -1,0 +1,8 @@
+namespace lab
+
+pub struct M { c: u64 }
+impl std.Show for M { fn show(m: Self, mut s: str) { s.push("A") } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = std.text.show(M { c: 1 })
+    std.sys.Stdio.write_out("$s\n")?
+}

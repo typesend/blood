@@ -1,0 +1,8 @@
+namespace lab
+
+pub struct M { c: u64 }
+pub fn M.total(m: M) -> u64 { m.c * 4 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = M { c: 5 }
+    std.sys.Stdio.write_out("${M.total(m)}\n")?
+}

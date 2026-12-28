@@ -1,0 +1,13 @@
+namespace lab
+
+pub struct lab.Tag { s: str }
+@interpolator
+pub fn lab.Tag.begin(holes: u64, static_bytes: u64) -> lab.Tag { lab.Tag { s: "" } }
+pub fn lab.Tag.lit(mut b: lab.Tag, s: str) { b.s.push(s) }
+pub fn lab.Tag.val(mut b: lab.Tag, v: u64) { b.s.push("<${v}>") }
+pub fn lab.Tag.finish(move b: lab.Tag) -> str { b.s.clone() }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let x = 5u64
+    let t = lab.Tag"a $x"
+    std.sys.Stdio.write_out("$t\n")?
+}

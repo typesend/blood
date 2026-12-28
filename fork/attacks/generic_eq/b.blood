@@ -1,0 +1,8 @@
+namespace lab
+
+pub struct M { c: u64 }
+impl Eq for M { fn eq(a: Self, b: Self) -> bool { a.c != b.c } }
+fn same<T: Eq>(a: T, b: T) -> bool { a == b }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${same(M { c: 5 }, M { c: 6 })}\n")?
+}

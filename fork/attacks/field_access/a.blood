@@ -1,0 +1,7 @@
+namespace lab
+
+pub struct M { a: u64, b: u64 }
+fn f(m: M) -> u64 { m.a }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${f(M { a: 1, b: 2 })}\n")?
+}

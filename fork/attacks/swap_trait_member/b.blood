@@ -1,0 +1,10 @@
+namespace lab
+
+pub trait T { fn b(x: Self) -> u64 { 1 }
+    fn a(x: Self) -> u64 { 2 } }
+pub struct M { c: u64 }
+impl T for M {}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = M { c: 5 }
+    std.sys.Stdio.write_out("${m.a()} ${m.b()}\n")?
+}

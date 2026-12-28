@@ -1,0 +1,8 @@
+namespace lab
+
+pub struct M { n: u64 }
+pub fn M.ev(m: M) -> u64 { if m.n == 0 { 1 } else { M { n: m.n - 1 }.od() } }
+pub fn M.od(m: M) -> u64 { if m.n == 0 { 7 } else { M { n: m.n - 1 }.ev() } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${M.ev(M { n: 3 })}\n")?
+}

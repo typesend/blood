@@ -1,0 +1,9 @@
+namespace lab
+
+pub trait Eat { fn eat(move x: Self) -> u64 }
+pub struct M { c: u64 }
+impl Eat for M { fn eat(move x: Self) -> u64 { 2 } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = M { c: 5 }
+    std.sys.Stdio.write_out("${m.eat()}\n")?
+}

@@ -1,0 +1,11 @@
+namespace lab
+
+pub trait Name { fn name(x: Self) -> str }
+pub struct A { n: u64 }
+pub struct B { n: u64 }
+impl Name for A { fn name(x: Self) -> str { "a" } }
+impl Name for B { fn name(x: Self) -> str { "b" } }
+fn say<T: Name>(x: T) -> str { x.name() }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${say(B { n: 1 })}\n")?
+}

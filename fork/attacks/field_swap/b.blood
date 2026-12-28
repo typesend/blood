@@ -1,0 +1,7 @@
+namespace lab
+
+pub struct P { x: u64, y: u64 }
+fn go(p: P) -> u64 { p.y * 10 + p.x }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${go(P { x: 3, y: 4 })}\n")?
+}

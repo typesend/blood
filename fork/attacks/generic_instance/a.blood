@@ -1,0 +1,6 @@
+namespace lab
+
+fn pick<T: std.Show>(x: T) -> str { "$x" }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${pick(1u64)}\n")?
+}

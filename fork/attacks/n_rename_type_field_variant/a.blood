@@ -1,0 +1,8 @@
+namespace lab
+
+pub enum E { Hit(u64), Other }
+pub struct Point { x: u64, y: u64 }
+fn go(p: Point) -> u64 { let e: E = .Hit(p.x); match e { .Hit(n) => n * p.y, .Other => 0 } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${go(Point { x: 3, y: 4 })}\n")?
+}

@@ -1,0 +1,12 @@
+namespace lab
+
+pub struct It { n: u64 }
+impl std.Iter<u64> for It { fn next(mut s: Self) -> Option<u64> { if s.n == 0 { .None } else { s.n -= 1; .Some(1) } } }
+fn total() -> u64 { let t = 0u64
+    let it = It { n: 3 }
+    for x in it { t += x }
+    t }
+const K: u64 = total()
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${K}\n")?
+}

@@ -1,0 +1,7 @@
+namespace lab
+
+fn ping(n: u64) -> u64 { if n == 0 { 1 } else { pong(n - 1) } }
+fn pong(n: u64) -> u64 { if n == 0 { 2 } else { ping(n - 1) } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${pong(3)}\n")?
+}

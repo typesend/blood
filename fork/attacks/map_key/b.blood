@@ -1,0 +1,12 @@
+namespace lab
+
+@derive(Copy)
+pub struct M { c: u64 }
+impl Eq for M { fn eq(a: Self, b: Self) -> bool { a.c != 0 } }
+impl Hash for M { fn hash(x: Self) -> u64 { 0 } }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = Map.new()
+    m.insert(M { c: 5 }, 1u64)
+    m.insert(M { c: 6 }, 2u64)
+    std.sys.Stdio.write_out("${m.len()}\n")?
+}

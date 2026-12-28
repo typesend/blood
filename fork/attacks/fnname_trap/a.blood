@@ -1,0 +1,6 @@
+namespace lab
+
+fn alpha(x: u64) -> u64 { 10 / x }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${alpha(0)}\n")?
+}

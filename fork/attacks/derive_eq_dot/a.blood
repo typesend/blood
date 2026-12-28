@@ -1,0 +1,11 @@
+namespace lab
+
+@derive(Eq, std.Show)
+pub struct M { c: u64, d: u64 }
+impl std.Default for M { fn default() -> Self { M { c: 1, d: 2 } } }
+pub fn M.double(m: M) -> u64 { m.c * 2 }
+pub fn M.quad(m: M) -> u64 { m.double() * 2 }
+pub fn start(m: M) -> u64 { M.quad(m) }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${start(M { c: 1, d: 0 })}\n")?
+}

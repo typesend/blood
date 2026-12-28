@@ -1,0 +1,6 @@
+namespace lab
+
+const A: [u64; 3] = [1, 5, 3]
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${A[1]}\n")?
+}

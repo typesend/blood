@@ -1,0 +1,8 @@
+namespace lab
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let gamma = 5u64
+    let delta = 6u64
+    dbg(gamma + delta)
+    std.sys.Stdio.write_out("x\n")?
+}

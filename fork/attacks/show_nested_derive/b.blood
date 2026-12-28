@@ -1,0 +1,9 @@
+namespace lab
+
+pub struct In { c: u64 }
+impl std.Show for In { fn show(m: Self, mut s: str) { s.push("B") } }
+@derive(std.Show)
+pub struct Out { i: In }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${Out { i: In { c: 1 } }}\n")?
+}

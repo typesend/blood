@@ -1,0 +1,6 @@
+namespace lab
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let t = (1u64, 2u64)
+    std.sys.Stdio.write_out("${t.0}\n")?
+}
