@@ -5,12 +5,30 @@ priv fn cv_store(dir: str) -> ConeVerdictStore {
     ConeVerdictStore { dir: "$dir/shared", context: .Some(kv_hash("ctx")), pure_context: kv_hash("pure") }
 }
 
-priv fn cv_host(dir: str, access: VerdictAccess) -> K2TestHost needs { std.os.Libc } fails { blood.emit.EmitFault } {
+priv fn cv_host(dir: str, access: VerdictAccess, read_only: bool = false) -> K2TestHost needs { std.os.Libc } fails { blood.emit.EmitFault } {
     let h = kp_host()?
     h.verdicts = .On(K2VerdictStore {
-        dir: "$dir/verdicts", access, context: .Some(kv_hash("local")), pure_context: kv_hash("local-pure"), cones: .Some(cv_store(dir))
+        dir: "$dir/verdicts", access, context: .Some(kv_hash("local")), pure_context: kv_hash("local-pure")
+        cones: .Some(ConeVerdictStore { read_only, ..cv_store(dir) })
     })
     h
+}
+
+/// The shared file of the test `cv_test("t", 1)` with cone `cone`.
+priv fn cv_path(dir: str, cone: str) -> str {
+    cone_verdict_path("$dir/shared", cone_verdict_key(cv_store(dir), cv_test("t", 1), kv_hash(cone)) ?? kv_hash(""))
+}
+
+/// Everything in `dir`, itself included, with what writing or removing would move.
+priv fn cv_listing(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let own = std.sys.Fs.lstat(dir)?
+    let out: Vec<str> = [". ${own.modified.ns} ${own.changed.ns}"]
+    for e in std.sys.Fs.list(dir)? {
+        let st = std.sys.Fs.lstat("$dir/${e.name}")?
+        out.push("${e.name} ${st.len} ${st.inode} ${st.modified.ns} ${st.changed.ns}")
+    }
+    out.sort()
+    out
 }
 
 priv fn cv_test(name: str, n: u64) -> blood.runner.SelectedTest {
@@ -138,10 +156,16 @@ test "only a store under the user's own cache shares unless told where" {
         defer { blood.drive_core.host_set_knob("SHARED_VERDICTS", saved) }
         blood.drive_core.host_set_knob("SHARED_VERDICTS", "")
         let root = blood.drive_core.resolve_cache_root()
-        assert cone_verdict_dir("$root/v1/ws/00112233445566778899aabbccddeeff/f1") == .Some("$root/v1/cones")
+        assert cone_verdict_dir("$root/v1/ws/00112233445566778899aabbccddeeff/f1") == .Some(("$root/v1/cones", false))
         assert cone_verdict_dir("/somewhere/else/db") is .None
         blood.drive_core.host_set_knob("SHARED_VERDICTS", "/team/passes")
-        assert cone_verdict_dir("/somewhere/else/db") == .Some("/team/passes")
+        assert cone_verdict_dir("/somewhere/else/db") == .Some(("/team/passes", false))
+        blood.drive_core.host_set_knob("SHARED_VERDICTS", "/team/passes:ro")
+        assert cone_verdict_dir("/somewhere/else/db") == .Some(("/team/passes", true))
+        for off in ["off:ro", "0:ro", ":ro", "relative/dir:ro"] {
+            blood.drive_core.host_set_knob("SHARED_VERDICTS", off)
+            assert cone_verdict_dir("$root/v1/ws/00112233445566778899aabbccddeeff/f1") is .None
+        }
         blood.drive_core.host_set_knob("SHARED_VERDICTS", "off")
         assert cone_verdict_dir("$root/v1/ws/00112233445566778899aabbccddeeff/f1") is .None
         blood.drive_core.host_set_knob("SHARED_VERDICTS", "relative/dir")
@@ -170,5 +194,151 @@ test "a second checkout answers every test from the first, and an edit re-runs o
         kv_helpers(root, "x + 40u64", "x * 2u64")?
         let third = kv_run(mut disk, "$dir/two", root, req, false)?
         for c in third.choices { assert c.cached }
+    }
+}
+
+test "a pass from a machine with another stack limit or wrapper flag answers nothing" {
+    let context = kv_hash("ctx")
+    assert cone_verdict_on_machine(context, 8u64, []) == cone_verdict_on_machine(context, 8u64, [])
+    assert cone_verdict_on_machine(context, 8u64, []) != cone_verdict_on_machine(context, 64u64, [])
+    assert cone_verdict_on_machine(context, 8u64, [""]) != cone_verdict_on_machine(context, 8u64, ["-lm"])
+}
+
+test "a cache reached through a link still shares, and a store outside it still does not" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-verdict-link")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = blood.drive_core.env_text(SHARED_VERDICTS_ENV)
+        defer { blood.drive_core.host_set_knob("SHARED_VERDICTS", saved) }
+        blood.drive_core.host_set_knob("SHARED_VERDICTS", "")
+        let cache = blood.drive_core.env_text("BLOOD_CACHE_DIR")
+        defer { blood.drive_core.host_set_knob("CACHE_DIR", cache) }
+        for sub in ["real/cache/v1/ws/abc/f1", "elsewhere/db"] { std.sys.Fs.make_dir_all("$dir/$sub")? }
+        std.os.symlink("$dir/real", "$dir/link")?
+        // Above the cache folder: upstream refuses a cache folder that is itself a link.
+        blood.drive_core.host_set_knob("CACHE_DIR", "$dir/link/cache")
+        // The store's path arrives resolved; the same store spelled through the link counts too.
+        let real = std.os.physical_path("$dir/real/cache")?
+        let shared: Option<(str, bool)> = .Some(("$dir/link/cache/v1/cones", false))
+        assert cone_verdict_dir("$real/v1/ws/abc/f1") == shared
+        assert cone_verdict_dir("$dir/link/cache/v1/ws/abc/f1") == shared
+        assert cone_verdict_dir("$dir/elsewhere/db") is .None
+    }
+}
+
+test "a named folder that cannot work says why" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-verdict-unusable")?
+        defer { std.os.remove_all(dir) ?? () }
+        std.sys.Fs.write("$dir/file", std.bytes.of_str("a file"))?
+        assert cone_verdict_unusable("$dir/missing", true) is .Some(_)
+        assert !(std.sys.Fs.exists("$dir/missing")?)
+        assert cone_verdict_unusable("$dir/new", false) is .None
+        assert cone_verdict_unusable("$dir/new", true) is .None
+        assert cone_verdict_unusable("$dir/file", false) is .Some(_)
+        assert cone_verdict_unusable("$dir/file", true) is .Some(_)
+    }
+}
+
+test "a read-only directory is left as it was, and a failure seen here still stops it answering" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-verdict-ro")?
+        defer { std.os.remove_all(dir) ?? () }
+        let ci = cv_host("$dir", .ReadWrite)?
+        assert !cv_ask(mut ci, cv_test("t", 1), "c", .Complete)
+        let before = cv_listing("$dir/shared")?
+        let here = cv_host("$dir", .ReadWrite, true)?
+        assert cv_ask(mut here, cv_test("t", 1), "c", .Complete)
+        // A run told not to read sees `t` fail, and another test is new.
+        let fresh = cv_host("$dir", .WriteOnly, true)?
+        assert !cv_ask(mut fresh, cv_test("t", 1), "c", .Failed)
+        assert !cv_ask(mut here, cv_test("new", 2), "d", .Complete)
+        assert cv_listing("$dir/shared")? == before
+        // The shared pass is still there. Neither the test nor a renamed copy of it takes it.
+        assert !cv_ask(mut here, cv_test("t", 1), "c", .Failed)
+        assert !cv_ask(mut here, cv_test("renamed", 3), "c", .Failed)
+        // Once it passes here, it is shared to this checkout again.
+        assert !cv_ask(mut here, cv_test("t", 1), "c", .Complete)
+        assert cv_ask(mut here, cv_test("t", 1), "c", .Complete)
+        assert cv_listing("$dir/shared")? == before
+    }
+}
+
+test "a partial, foreign or newer file in the shared directory is only a miss" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-verdict-bad")?
+        defer { std.os.remove_all(dir) ?? () }
+        let h = cv_host(dir, .ReadWrite, true)?
+        let writer = cv_host(dir, .ReadWrite)?
+        assert !cv_ask(mut writer, cv_test("t", 1), "c", .Complete)
+        let path = cv_path(dir, "c")
+        let good = std.sys.Fs.read(path)?
+        let key = cone_verdict_key(cv_store(dir), cv_test("t", 1), kv_hash("c")) ?? kv_hash("")
+        let row = ConeVerdictRow { key, engine: k2_engine_code(.Vm), ran: 1u64 }
+        let torn: Vec<u8> = good.clone()
+        torn.truncate(good.len() / 2)
+        let longer: Vec<u8> = good.clone()
+        longer.push(0u8)
+        let zeroed: Vec<u8> = Vec.filled(good.len(), 0u8)
+        let newer = k2_pack_enveloped("blood.cone.verdict.v2", row) ?? []
+        let wider = k2_pack_enveloped(CONE_VERDICT_DOMAIN, (row, 1u64)) ?? []
+        let other_engine = k2_pack_enveloped(CONE_VERDICT_DOMAIN, ConeVerdictRow { engine: 9u8, ..row }) ?? []
+        let other_span = k2_pack_enveloped(CONE_VERDICT_DOMAIN, ConeVerdictRow { ran: 2u64, ..row }) ?? []
+        let empty: Vec<u8> = []
+        for bad in [empty, torn, longer, zeroed, newer, wider, other_engine, other_span, std.bytes.of_str("not a verdict")] {
+            std.sys.Fs.write(path, bad.clone())?
+            assert !cv_ask(mut h, cv_test("t", 1), "c", .Complete)
+        }
+        std.sys.Fs.write(path, good)?
+        assert cv_ask(mut h, cv_test("t", 1), "c", .Complete)
+    }
+}
+
+test "a shared directory that is missing, is a file or vanishes does not fail a run" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-verdict-gone")?
+        defer { std.os.remove_all(dir) ?? () }
+        let reader = cv_host(dir, .ReadWrite, true)?
+        assert !cv_ask(mut reader, cv_test("t", 1), "c", .Complete)
+        assert !(std.sys.Fs.exists("$dir/shared")?)
+        std.sys.Fs.write("$dir/shared", std.bytes.of_str("a file"))?
+        assert !cv_ask(mut reader, cv_test("t", 1), "c", .Complete)
+        let writer = cv_host(dir, .ReadWrite)?
+        assert !cv_ask(mut writer, cv_test("u", 2), "d", .Complete)
+        assert !cv_ask(mut writer, cv_test("u", 2), "d", .Failed)
+        std.sys.Fs.remove("$dir/shared")?
+        assert !cv_ask(mut writer, cv_test("v", 3), "e", .Complete)
+        std.os.remove_all("$dir/shared")?
+        assert !cv_ask(mut reader, cv_test("w", 4), "e", .Complete)
+        assert !(std.sys.Fs.exists("$dir/shared")?)
+        // Something other than a file where a pass belongs.
+        std.sys.Fs.make_dir_all(cv_path(dir, "f"))?
+        assert !cv_ask(mut writer, cv_test("x", 5), "f", .Complete)
+        assert !cv_ask(mut reader, cv_test("y", 6), "f", .Complete)
+    }
+}
+
+test "a run reading a team's directory runs what changed and leaves every file as it was" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-verdict-team")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = blood.drive_core.env_text(SHARED_VERDICTS_ENV)
+        defer { blood.drive_core.host_set_knob("SHARED_VERDICTS", saved) }
+        let disk = blood.drive_core.system_disk()
+        for side in ["ci", "dev"] { std.sys.Fs.make_dir_all("$dir/$side")?; kf_seed_std("$dir/$side")? }
+        let req = TestRequest {}
+        blood.drive_core.host_set_knob("SHARED_VERDICTS", "$dir/shared")
+        let first = kv_run(mut disk, "$dir/ci", kv_app("$dir/ci")?, req, false)?
+        assert first.ok
+        let before = cv_listing("$dir/shared")?
+        blood.drive_core.host_set_knob("SHARED_VERDICTS", "$dir/shared:ro")
+        let root = kv_app("$dir/dev")?
+        // `a1` and `a2` break, `b1` is unchanged and `c1` is new.
+        kv_helpers(root, "x + 41u64", "x * 2u64")?
+        std.sys.Fs.write("$root/src/more_tests.blood", std.bytes.of_str("namespace app;\ntest \"c1\" { assert double(4u64) == 8u64 }\n"))?
+        let second = kv_run(mut disk, "$dir/dev", root, req, false)?
+        assert !second.ok && second.failed == 2 && second.cached == 1
+        assert kv_cached(second, "app.b1")
+        assert cv_listing("$dir/shared")? == before
     }
 }
