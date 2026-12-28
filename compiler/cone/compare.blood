@@ -279,7 +279,10 @@ pub fn compare(old: Vec<Function>, new: Vec<Function>) -> Comparison {
                         let read = beside(old, new, [i], [j], false, mut out)
                         if !x.eq(y) { out.changed.push(change_of(name, a.detail, b.detail)) }
                         else if read {
-                            if a.def is .Some(was) && b.def is .Some(is_now) && !was.eq(is_now) { out.rewritten.push(name.clone()) }
+                            // What runs beside it is part of how it behaves, so where that differs
+                            // it is only listed there.
+                            let beside_same = a.linked is .Some(c) && b.linked is .Some(d) && c.eq(d)
+                            if beside_same && a.def is .Some(was) && b.def is .Some(is_now) && !was.eq(is_now) { out.rewritten.push(name.clone()) }
                             else { out.unchanged += 1 }
                         }
                     }

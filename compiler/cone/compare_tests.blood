@@ -217,3 +217,16 @@ test "a renamed function is still judged by what runs beside it" {
     assert names(group.unknown) == "app.c app.d"
     assert group.verdict() == .Unsure
 }
+
+test "a rewrite is the same behaviour only while what runs beside it is" {
+    let old = leaf_fn("app.a", 1)
+    old.def = .Some(mark(20))
+    let new = leaf_fn("app.a", 1)
+    new.def = .Some(mark(21))
+    let c = compare([old.clone()], [new.clone()])
+    assert std.text.join(c.rewritten, " ") == "app.a" && c.verdict() == .Same
+    new.linked = .Some(mark(9))
+    let under = compare([old], [new])
+    assert under.rewritten.len() == 0 && std.text.join(under.linked, " ") == "app.a"
+    assert under.verdict() == .Differs
+}
