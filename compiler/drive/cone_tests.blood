@@ -73,6 +73,19 @@ test "C that reads a file the cone cannot follow is refused, naming the source" 
     }
 }
 
+test "a generic function has its hash as written and no cone" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-generic")?
+        defer { std.os.remove_all(dir) ?? () }
+        b2b_put("$dir/app", "package.blood", "Package { name: \"app\" }\n")
+        b2b_put("$dir/app", "lib.blood", "namespace app\npub fn same<T>(move x: T) -> T { x }\n")
+        let out = cone_at("$dir/app", "$dir/db", "app.same")?
+        assert out.code == 0
+        assert out.text.starts_with(blood.cone.DEF_PREFIX) && out.text.contains("  app.same\n")
+        assert cone_at("$dir/app", "$dir/db", "app.nope")?.code == 1
+    }
+}
+
 test "a function that quotes a definition is refused, and so is its caller" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "cone-quote")?
@@ -90,6 +103,8 @@ test "a function that quotes a definition is refused, and so is its caller" {
         let all = cone_at(dir, "$dir/db", "app")?
         std.r#test.assert_msg(all.code == 0 && all.text.contains("  app.plain\n") && all.text.contains("  app.yes\n"), all.text)
         assert all.text.contains("  app.go (a function quotes a definition") && all.text.contains("  app.see (a function quotes a definition")
+        // Their hash as written follows the quoted definition, so they have that one.
+        std.r#test.assert_msg(all.text.contains("  app.go\n") && all.text.contains("  app.see\n"), all.text)
     }
 }
 

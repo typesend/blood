@@ -7,8 +7,8 @@
 /// Each side is first read for definition hashes alone, which compiles nothing. Both sides use one
 /// compiler, std and target, so an equal definition hash means equal behavior and that function is
 /// done. A definition hash leaves out what runs beside the definition, so that is compared apart:
-/// the C its package links with the functions C can call back, and the std library where the
-/// checkout holds it. Only the functions this leaves open are then compiled on both sides and
+/// the C its package links with the functions C can call back, and the runtime the compiler adds.
+/// Only the functions this leaves open are then compiled on both sides and
 /// compared by their cones. A generic function, a caller-layer one, an impl or a layer has no cone
 /// and is compared by its definition hash alone.
 ///
@@ -18,7 +18,7 @@
 ///
 /// Exit codes: 0 nothing changed (renames and rewrites to the same code are not changes), 1 something changed or was edited, 2
 /// nothing was compared, 3 no change was seen but some definitions can't be told: they have no
-/// hash, their C can't be hashed, or the std library differs under a definition hash.
+/// hash, their C can't be hashed, or the runtime differs under a definition hash.
 namespace blood.drive;
 
 /// What reading one side leaves for the comparison. `keep` is false for a plain `blood hash`.
@@ -29,11 +29,11 @@ priv struct ConeSide {
     priv broken: bool = false
     /// It checked, and then could not be compiled.
     priv late: bool = false
+    /// `--defs`: hash every definition as written, and close nothing.
+    priv defs_only: bool = false
     /// The binary being checked and what its record claims, for `--binary` alone.
     priv claim: Option<blood.cone.Record> = .None
     priv binary: str = ""
-    /// `--defs`: hash what was written and compile nothing.
-    priv defs: bool = false
     /// The functions a comparison still needs compiled. While it is empty a side reads only
     /// definition hashes.
     priv compile: Set<str> = Set.new()
@@ -42,8 +42,8 @@ priv struct ConeSide {
     priv functions: Vec<blood.cone.Function> = []
     /// The definition hash of each selected definition, or why it has none.
     priv written: Map<blood_core.DefName, ConeWritten> = Map.new()
-    /// The std library's sources where the checkout holds them, `None` when unreadable.
-    priv std: Option<blood.Hash> = .None
+    /// The definition hashes of the runtime the compiler adds, `None` when one has none.
+    priv runtime: Option<blood.Hash> = .None
     /// Which targets named nothing here, by position.
     priv missing: Set<u64> = Set.new()
     /// Each target as it reads from any copy of the checkout.
@@ -158,7 +158,7 @@ priv fn cone_def_side(
     fmt: blood.diag.RenderFormat,
 ) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     if defs.len() == 0 { return .Ok(()) }
-    match cone_def_values(defs, mut owner, disk, lib, sites, staged, records, request, fmt) {
+    match cone_def_values([d.id for d in defs], mut owner, disk, lib, sites, staged, records, request, fmt) {
         .Ok(values) => for i in 0..defs.len() { side.written.insert(defs[i].name.clone(), values[i].clone()) }
         .Err(refused) => return .Err(refused)
     }
@@ -244,7 +244,7 @@ priv fn cone_def_beside(
     }
     let hashes: Vec<blood.Hash> = []
     if called.len() != 0 {
-        match cone_def_values(called, mut owner, disk, lib, sites, staged, records, request, fmt) {
+        match cone_def_values([d.id for d in called], mut owner, disk, lib, sites, staged, records, request, fmt) {
             .Ok(values) => for value in values {
                 let .Some(hash) = value.hash else { return .Ok(.Err("a function C can call back has ${value.why}")) }
                 hashes.push(hash)
@@ -299,27 +299,41 @@ priv fn cone_def_besides(
     .Ok(())
 }
 
-/// The sources of the std library the checkout at `root` holds. `def` does not follow the runtime
-/// the compiler adds, which is built from them. `None` when one can't be read.
-priv fn cone_std_digest(mut disk: blood.drive_core.Disk, root: str, program: blood.drive_core.PkgProgram) -> Option<blood.Hash> needs { std.os.Libc } {
-    let homes: Vec<str> = [meta.root.clone() for meta in program.pkgs if meta.name == "std"]
-    let files: Vec<str> = []
-    for f in program.files {
-        for home in homes {
-            if blood.pkg_root_holds(home, f.path) { files.push(f.path.clone()); break }
-        }
+/// One hash over the `def1:` of everything the compiler links into a program without its source
+/// naming it: the runtime roots, and the property-test helpers it adds for a taped test. No
+/// definition's own hash follows these. `None` when one of them has no hash.
+priv fn cone_def_runtime(
+    decls: [V2Decl],
+    ids: Map<blood_core.DefName, blood_core.DefId>,
+    mut owner: blood.store_v2.Session,
+    disk: blood.drive_core.Disk,
+    lib: QueryStd,
+    sites: ImportSites,
+    staged: bool,
+    records: u64,
+    request: blood.query.QueryRequest,
+    fmt: blood.diag.RenderFormat,
+) -> Result<Option<blood.Hash>, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let raw = request.parameters.get_cloned(blood.query.close_target_key()) ?? return .Err(cone_error("cone_gap", "missing target", fmt))
+    let target = blood_core.unpacked<blood.query.CloseTarget>(raw) ?? return .Err(cone_error("cone_gap", "invalid target", fmt))
+    let roots: Vec<(str, blood_core.DefId)> = [(r.name.clone(), r.id) for r in target.runtime]
+    for d in decls {
+        if d.name.pkg != "std" { continue }
+        let full = blood.declared_join(d.name.ns, d.name.label)
+        if !blood.link.rt_is_prop_helper(full) { continue }
+        if ids.lookup(d.name) is .Some(id) { roots.push((move full, id)) }
     }
-    files.sort()
+    // cache-key: order-independent: the runtime is a set of named functions
+    roots.sort_by({ a, b => a.0.cmp(b.0) })
     let out: Vec<u8> = []
-    for path in files {
-        let bytes = try { blood.drive_core.disk_read(mut disk, if path.starts_with("/") { path.clone() } else { "$root/$path" })? } catch {
-            std.NotFound => return .None
-            blood.drive_core.IoFailed { .. } => return .None
+    match cone_def_values([root.1 for root in roots], mut owner, disk, lib, sites, staged, records, request, fmt) {
+        .Ok(values) => for i in 0..roots.len() {
+            let .Some(hash) = values[i].hash else { return .Ok(.None) }
+            bind.Pack.pack((roots[i].0.clone(), hash), mut out.items)
         }
-        bind.Pack.pack(path, mut out.items)
-        bind.Pack.pack(blood.cone.definition_digest(bytes), mut out.items)
+        .Err(refused) => return .Err(refused)
     }
-    .Some(blood.cone.definition_digest(out))
+    .Ok(.Some(blood.cone.definition_digest(out)))
 }
 
 /// Run git in `at` with nothing of the caller's environment or configuration that could move it.
@@ -486,9 +500,9 @@ priv fn cone_merge(mut side: Vec<blood.cone.Function>, compiled: Vec<blood.cone.
     }
 }
 
-priv fn cone_other_std(mut function: blood.cone.Function) {
+priv fn cone_other_runtime(mut function: blood.cone.Function) {
     function.def_linked = .None
-    if function.code is .None && function.def is .Some(_) { function.note = "the std library differs between the two versions" }
+    if function.code is .None && function.def is .Some(_) { function.note = "the runtime the compiler adds differs between the two versions" }
 }
 
 fn cone_compare(inv: CliInvocation, root: str, identity: blood.emit.BinaryIdentity, req: ConeRequest, base: str, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
@@ -538,10 +552,10 @@ fn cone_compare(inv: CliInvocation, root: str, identity: blood.emit.BinaryIdenti
         }
     }
     // An equal `def` says nothing about two runtimes.
-    let one_std = match (old.std, new.std) { (.Some(a), .Some(b)) => a.eq(b), _ => false }
-    if !one_std {
-        for function in mut old.functions { cone_other_std(mut function) }
-        for function in mut new.functions { cone_other_std(mut function) }
+    let one_runtime = match (old.runtime, new.runtime) { (.Some(a), .Some(b)) => a.eq(b), _ => false }
+    if !one_runtime {
+        for function in mut old.functions { cone_other_runtime(mut function) }
+        for function in mut new.functions { cone_other_runtime(mut function) }
     }
     let compile = Set.new<str>()
     for name in cone_to_compile(old.functions, new.functions).items_view() {
