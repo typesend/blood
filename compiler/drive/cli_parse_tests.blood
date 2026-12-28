@@ -1461,6 +1461,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         if flag == "--target" { return ["run", "--target", "x86_64-unknown-linux-gnu"] }
         return ["run", flag.clone()]
     }
+    if verb == "cone" { return ["cone", "--compare", "HEAD", "app.main"] }
     [verb.clone(), flag.clone()]
 }
 

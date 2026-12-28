@@ -1,0 +1,321 @@
+/// `blood cone --compare REF TARGET...`: what differs between a git commit and the working tree.
+///
+/// The old version is read out of git into a directory of its own through a throwaway index, so the
+/// checkout, its index, its branch and its worktree list stay as they were. Each side is then
+/// hashed the way `blood cone` hashes it, and [[blood.cone.compare]] says what differs.
+///
+/// Both sides read a new store of their own. A deriver can be handed what an earlier build left in
+/// a store (#8538), so a used store against a new one would report changes nobody made, and an
+/// explicit store can name another checkout (#1222).
+///
+/// Exit codes: 0 nothing changed (renames are not changes), 1 something changed or was edited, 2
+/// nothing was compared, 3 no change was seen but some definitions can't be told: they have no
+/// cone, or their C can't be hashed.
+namespace blood.drive;
+
+/// What reading one side leaves for the comparison. `keep` is false for a plain `blood cone`.
+priv struct ConeSide {
+    priv keep: bool = false
+    priv done: bool = false
+    /// The side did not check or load, as opposed to failing some other way.
+    priv broken: bool = false
+    /// It checked, and then could not be compiled.
+    priv late: bool = false
+    priv functions: Vec<blood.cone.Function> = []
+    /// Which targets named nothing here, by position.
+    priv missing: Set<u64> = Set.new()
+    /// Each target as it reads from any copy of the checkout.
+    priv targets: Vec<str> = []
+    /// What each definition of this side is called.
+    priv named: Map<blood.ingest.Lineage, str> = Map.new()
+}
+
+@derive(std.Json)
+priv struct ConeCompareReport {
+    schema_version: u64 = 1
+    ok: bool = true
+    base: str
+    commit: str
+    verdict: str
+    changed: Vec<blood.cone.Change>
+    edited: Vec<blood.cone.Entry>
+    renamed: Vec<blood.cone.Rename>
+    added: Vec<blood.cone.Entry>
+    removed: Vec<blood.cone.Entry>
+    linked: Vec<str>
+    unknown: Vec<blood.cone.Entry>
+    unchanged: u64
+}
+
+@derive(std.Json)
+priv struct ConeCompareRefusal { schema_version: u64 = 1, ok: bool = false, error: str, message: str }
+
+priv const CONE_NOTHING_COMPARED: u8 = 2
+
+priv fn cone_compare_refusal(kind: str, message: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if fmt is .Json { return blood.diag.Rendered.json(ConeCompareRefusal { error: kind.clone(), message: message.clone() }, CONE_NOTHING_COMPARED) }
+    blood.diag.Rendered { text: "cone: nothing compared: $message\n", code: CONE_NOTHING_COMPARED }
+}
+
+/// The definitions `targets` name. A comparison resolves each target alone, because a target may
+/// name something only one side has.
+priv fn cone_names(
+    root: str,
+    observed: Map<str, blood_core.ContentDigest>,
+    program: blood.drive_core.PkgProgram,
+    decls: [V2Decl],
+    targets: [str],
+    mut side: ConeSide,
+) -> Result<Vec<blood_core.DefName>, str> {
+    if !side.keep { return prof_k2_prove_targets(root, observed, program, decls, targets) }
+    let out: Vec<blood_core.DefName> = []
+    let seen = Set.new<blood_core.DefName>()
+    for i in 0..targets.len() {
+        side.targets.push(cone_portable_target(root, observed, targets[i]))
+        match prof_k2_prove_targets(root, observed, program, decls, [targets[i].clone()]) {
+            .Ok(names) => for name in names { if seen.insert(name.clone()) { out.push(name.clone()) } }
+            .Err => { let _ = side.missing.insert(i) }
+        }
+    }
+    .Ok(out)
+}
+
+/// A path target is typed against the working directory, which is in the checkout and not in a copy
+/// of it, so it is rewritten against the root. Anything else is left as typed.
+priv fn cone_portable_target(root: str, observed: Map<str, blood_core.ContentDigest>, raw: str) -> str {
+    if lint_k2_file(observed, qv2_target(root, raw), raw) is .Some(file) { return file.clone() }
+    let dir = cli_path_key(qv2_rel_key(root, raw))
+    if raw.ends_with(".blood") { return dir }
+    let is_dir = raw == "." || raw.ends_with("/")
+        || (!raw.contains(":") && (for file in observed.keys_view() { if lint_in_dir(file, dir) { break true } } else { false }))
+    if !is_dir { return raw.clone() }
+    if dir == "" || dir == "." { "." } else { "$dir/" }
+}
+
+/// What each definition is called, by the identity a compiled instance names it with.
+priv fn cone_named(ids: Map<blood_core.DefName, blood_core.DefId>, mut side: ConeSide) {
+    for name in ids.keys_view() {
+        if ids.lookup(name) is .Some(id) { side.named.insert(blood.query.as_lineage(id), cone_label(name)) }
+    }
+}
+
+/// The definition of `name` as the store holds it, with what it refers to by name.
+priv fn cone_definition(
+    mut owner: blood.store_v2.Session,
+    name: blood_core.DefName,
+    id: blood_core.DefId,
+    named: Map<blood.ingest.Lineage, str>,
+) -> Option<blood.Hash> needs { std.sys.Fs } {
+    let .Ok(input) = qv2_member_form_result(mut owner, name, id) else { return .None }
+    let out = blood.ingest.slot_form_encode(input.form)
+    for target in input.targets {
+        match target {
+            .Follow { lineage } => match named.lookup(lineage) {
+                .Some(label) => bind.Pack.pack((0u8, label), mut out.items)
+                .None => bind.Pack.pack((1u8, lineage), mut out.items)
+            }
+            .Pinned { def } => bind.Pack.pack((2u8, def), mut out.items)
+        }
+    }
+    .Some(blood.cone.definition_digest(out))
+}
+
+/// Add every definition the targets named that no row stands for, so none drops out unseen, and
+/// give every one the hash of its definition as written.
+priv fn cone_uncoded(
+    mut owner: blood.store_v2.Session,
+    names: Vec<blood_core.DefName>,
+    ids: Map<blood_core.DefName, blood_core.DefId>,
+    skipped: Vec<ConeSkip>,
+    mut side: ConeSide,
+) needs { std.sys.Fs } {
+    let labelled = Map.with_capacity<str, blood_core.DefName>(names.len())
+    for name in names { labelled.insert(cone_label(name), name.clone()) }
+    // The one place a definition without a cone enters a comparison. A `def1:` hash for generic
+    // and caller-layer functions goes here as its `code`, with `linked` saying what runs beside
+    // it, and it is then compared and paired like any other.
+    for skip in skipped {
+        side.functions.push(blood.cone.Function {
+            name: skip.name.clone(),
+            note: skip.reason.clone(),
+            only_if_edited: skip.reason != CONE_GENERIC && skip.reason != CONE_OPEN,
+        })
+    }
+    // Text decides only where a side has no code, but the other side may be the one with it.
+    for i in 0..side.functions.len() {
+        let .Some(name) = labelled.get_view(side.functions[i].name) else { continue }
+        let .Some(id) = ids.lookup(name) else { continue }
+        let definition = cone_definition(mut owner, name, id, side.named)
+        side.functions[i].definition = definition
+    }
+    let seen = Set.new<str>()
+    for function in side.functions { let _ = seen.insert(function.name.clone()) }
+    for name in names {
+        let label = cone_label(name)
+        if !seen.contains(label) { side.functions.push(blood.cone.Function { name: move label, note: "no cone was read for it" }) }
+    }
+}
+
+/// Run git in `at` with nothing of the caller's environment or configuration that could move it.
+priv fn cone_git(exe: str, at: str, index: Option<str>, args: [str]) -> Result<str, str> needs { std.os.Libc } {
+    let command = std.sys.command(exe)
+    let all: Vec<str> = [
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.autocrlf=false",
+        "-c", "core.eol=lf",
+        "-c", "core.sparseCheckout=false",
+        "-C", at.clone(),
+    ]
+    for arg in args { all.push(arg.clone()) }
+    command.args = move all
+    command.env = .Some(pkg_git_isolated_env(index))
+    command.timeout_ns = PKG_GIT_TIMEOUT_NS
+    match provide { std.sys.SystemProcess } { try std.sys.Process.run_status(command) } {
+        .Ok(out) => if out.status is .Code { code: 0 } { .Ok(out.stdout.clone()) } else { .Err(out.stderr.trim()) }
+        .Err => .Err("git did not run")
+    }
+}
+
+/// Which commit `base` is, and where the workspace at `root` sits in its repository.
+priv struct ConeCommit { priv hash: str, priv top: str, priv prefix: str }
+
+priv fn cone_commit(exe: str, root: str, base: str) -> Result<ConeCommit, str> needs { std.os.Libc } {
+    let where = match cone_git(exe, root, .None, ["rev-parse", "--show-toplevel", "--show-prefix"]) {
+        .Ok(text) => text
+        .Err(why) => return .Err("$root is not in a git checkout: $why")
+    }
+    let split = std.text.find_byte_in(where, 0, where.len(), '\n')
+    if split >= where.len() { return .Err("$root is not in a git working tree") }
+    let top = where[0..split].clone()
+    let prefix = where[split + 1..where.len()].trim()
+    match cone_git(exe, root, .None, ["rev-parse", "--verify", "--quiet", "--end-of-options", "$base^{commit}"]) {
+        .Ok(hash) => .Ok(ConeCommit { hash: hash.trim(), top, prefix })
+        .Err => .Err("`$base` names no commit")
+    }
+}
+
+/// Write the files of `commit` under `dir/tree` through an index of its own in `dir`.
+priv fn cone_extract(exe: str, commit: ConeCommit, dir: str) -> Result<(), str> needs { std.os.Libc } {
+    let index = "$dir/index"
+    let _ = cone_git(exe, commit.top, .Some(index.clone()), ["read-tree", "--end-of-options", commit.hash.clone()])?
+    let _ = cone_git(exe, commit.top, .Some(index), ["checkout-index", "-a", "-f", "--prefix=$dir/tree/"])?
+    .Ok(())
+}
+
+/// One section of the text report; nothing when it has no lines.
+priv fn cone_section(mut out: str, title: str, lines: Vec<str>) {
+    if lines.len() == 0 { return }
+    out.push("$title:\n")
+    for line in lines { out.push("  $line\n") }
+}
+
+priv fn cone_entry_line(entry: blood.cone.Entry) -> str {
+    if entry.note == "" { entry.name.clone() } else { "${entry.name} (${entry.note})" }
+}
+
+priv fn cone_compare_text(c: blood.cone.Comparison, base: str) -> str {
+    let own: Vec<str> = []
+    let through: Vec<str> = []
+    let either: Vec<str> = []
+    for change in c.changed {
+        let called = std.text.join(change.through, ", ")
+        match change.own {
+            .Some(true) => own.push(if called == "" { change.name.clone() } else { "${change.name} (and through $called)" })
+            .Some(false) => through.push("${change.name} (through $called)")
+            .None => either.push(change.name.clone())
+        }
+    }
+    let out = ""
+    cone_section(mut out, "changed, own code", own)
+    cone_section(mut out, "changed, only through what they call", through)
+    cone_section(mut out, "changed, own code or a callee's", either)
+    cone_section(mut out, "edited, effect can't be told", [cone_entry_line(e) for e in c.edited])
+    cone_section(mut out, "renamed", [
+        "${std.text.join(r.from, ", ")} -> ${std.text.join(r.to, ", ")}" for r in c.renamed
+    ])
+    cone_section(mut out, "added", [cone_entry_line(e) for e in c.added])
+    cone_section(mut out, "removed", [cone_entry_line(e) for e in c.removed])
+    cone_section(mut out, "linked C, the runtime or exported functions under these changed", [n.clone() for n in c.linked])
+    cone_section(mut out, "can't tell", [cone_entry_line(e) for e in c.unknown])
+    let counts = "${c.changed.len()} changed, ${c.edited.len()} edited, ${c.added.len()} added, ${c.removed.len()} removed, ${c.unchanged} unchanged, ${c.unknown.len()} can't tell"
+    match c.verdict() {
+        .Same => out.push("nothing changed from $base: ${c.unchanged} with the same cone (names and line numbers in crash messages may differ)\n")
+        .Differs => out.push("$counts since $base\n")
+        .Unsure => out.push("no change seen from $base in the ${c.unchanged} that could be compared; ${c.unknown.len()} can't be told\n")
+    }
+    out
+}
+
+priv fn cone_compare_render(c: blood.cone.Comparison, base: str, commit: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let (verdict, code): (str, u8) = match c.verdict() { .Same => ("same", 0u8), .Differs => ("changed", 1u8), .Unsure => ("unknown", 3u8) }
+    if !(fmt is .Json) { return blood.diag.Rendered { text: cone_compare_text(c, base), code } }
+    blood.diag.Rendered.json(ConeCompareReport {
+        base: base.clone(), commit: commit.clone(), verdict: verdict.clone(),
+        changed: c.changed.clone(), edited: c.edited.clone(), renamed: c.renamed.clone(), added: c.added.clone(), removed: c.removed.clone(),
+        linked: c.linked.clone(), unknown: c.unknown.clone(), unchanged: c.unchanged,
+    }, code)
+}
+
+/// A side that could not be hashed, with the reason the same `blood cone` would have printed.
+priv fn cone_side_refusal(name: str, side: ConeSide, inner: blood.diag.Rendered, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let why = if side.late { "$name does not compile (`blood check` may still pass it)" }
+        else if side.broken { "$name does not compile" }
+        else { "cannot hash $name" }
+    cone_compare_refusal(if side.broken { "does_not_compile" } else { "cannot_hash" }, "$why\n${inner.text.trim()}", fmt)
+}
+
+/// `inv` reading a new store at `db`, whatever store it named.
+priv fn cone_own_store(inv: CliInvocation, db: str) -> CliInvocation {
+    CliInvocation { db: db.clone(), db_explicit: true, branch: DRIVE_DEFAULT_BRANCH, branch_explicit: false, slot: .None, read_only_store: false, frozen: false, ..inv.clone() }
+}
+
+fn cone_compare(inv: CliInvocation, root: str, identity: blood.emit.BinaryIdentity, req: ConeRequest, base: str, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let fmt = inv.format
+    let exe = try { pkg_git_exe()? } catch { PkgFault { why } => return cone_compare_refusal("git", why, fmt) }
+    let commit = match cone_commit(exe, root, base) {
+        .Ok(value) => value
+        .Err(why) => return cone_compare_refusal("git", why, fmt)
+    }
+
+    let made = blood.drive_core.scratch_work_dir("blood-cone-compare-")?
+    defer { std.os.remove_all(made) ?? () }
+    // The system temporary directory is reached through a link on macOS.
+    let dir = match provide { std.sys.SystemFs } { try std.sys.Fs.resolve(made) } {
+        .Ok(resolved) => resolved
+        .Err => made.clone()
+    }
+    if cone_extract(exe, commit, dir) is .Err(why) { return cone_compare_refusal("git", "cannot read $base: $why", fmt) }
+    // A side's own diagnostics are quoted inside this answer, so they are read as text.
+    let reading = CliInvocation { format: if fmt is .Json { .Compact } else { fmt }, ..inv.clone() }
+    let disk = blood.drive_core.system_disk()
+    let new_inv = cone_own_store(reading, "$dir/new-db")
+    let new_lib = qv2_load_std(mut disk, new_inv, root, identity.image)?
+    let new = ConeSide { keep: true }
+    let read = cone_read(new_inv, root, mut new_lib, identity, req.targets, mut prof, mut new)?
+    if !new.done { return cone_side_refusal("the working tree", new, read, fmt) }
+
+    let tree = "$dir/tree"
+    let old_root = if commit.prefix == "" { tree.clone() } else { "$tree/${cli_path_key(commit.prefix)}" }
+
+    let short = commit.hash[0..std.num.min<u64>(12, commit.hash.len())].clone()
+    let old_name = "$base ($short)"
+    let old = ConeSide { keep: true }
+    let old_inv = cone_own_store(reading, "$dir/old-db")
+    if !blood.drive_core.pkg_root_has_manifest(mut disk, old_root) && blood.drive_core.pkg_root_has_manifest(mut disk, root) {
+        return cone_compare_refusal("cannot_hash", "$old_name has no workspace or package manifest where this one is", fmt)
+    }
+    let old_lib = qv2_load_std(mut disk, old_inv, old_root, identity.image)?
+    let old_read = cone_read(old_inv, old_root, mut old_lib, identity, new.targets, mut prof, mut old)?
+    if !old.done {
+        let shown = blood.diag.Rendered { text: old_read.text.replace("$tree/", "$base:"), code: old_read.code }
+        return cone_side_refusal(old_name, old, shown, fmt)
+    }
+    for i in 0..req.targets.len() {
+        if new.missing.contains(i) && old.missing.contains(i) {
+            return cone_compare_refusal("not_found", "no definition named `${req.targets[i]}` in the working tree or in $old_name", fmt)
+        }
+    }
+    let result = blood.cone.compare(std.mem.take(mut old.functions), std.mem.take(mut new.functions))
+    cone_compare_render(result, base, commit.hash, fmt)
+}
