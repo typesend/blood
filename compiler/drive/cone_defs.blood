@@ -1,0 +1,225 @@
+/// `def1:` hashes: read each definition, and every definition it names, from a check. Nothing is
+/// compiled. `blood cone` gives one to each function and test, the only hash for those it cannot
+/// close (generic ones and ones whose caller supplies a layer). `blood cone --defs` gives one to
+/// every function, test, impl and layer, and compiles nothing.
+namespace blood.drive;
+
+/// A selected definition that is to get a definition hash.
+priv struct ConeDef { priv name: blood_core.DefName, priv id: blood_core.DefId, priv kind: str }
+
+/// One definition's node, with what it names still as ids. `refused` says why it could not be
+/// read, and is `""` when it was.
+priv struct ConeDefRead {
+    priv label: str = ""
+    priv own: Vec<u8> = []
+    priv refs: Vec<blood_core.DefId> = []
+    priv loose: Vec<blood_core.DefId> = []
+    priv refused: str = ""
+}
+
+priv fn cone_def_products(ids: [blood_core.DefId]) -> Vec<blood_core.Product> {
+    let out: Vec<blood_core.Product> = []
+    for id in ids {
+        out.push(blood.query.member_product(id, .Check))
+        out.push(blood.query.member_product(id, .Contract))
+    }
+    out
+}
+
+/// What `id` is on its own: its stored form and checked graphs, and what they name.
+///
+/// A slot is the form's and the graphs' way to name a definition. The checker's table says what
+/// each one settled on. The stored form's own targets are followed too, so that a name the check
+/// did not keep is still in the hash.
+priv fn cone_def_read(mut cs: blood.query.QuerySession, id: blood_core.DefId) -> ConeDefRead needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let Option.Some(input) = cs.member_at(id)? else { return ConeDefRead { refused: "it names a definition the store does not hold" } }
+    let label = cone_label(input.name)
+    // A quote writes the store's number for the definition that holds it into its graph.
+    let self_mark = "${blood.slot_lineage_handle(id.hi, id.lo).hex()}#"
+    let out = ConeDefRead { label: label.clone() }
+    bind.Pack.pack(input.form.canon, mut out.own.items)
+    bind.Pack.pack(input.form.init_orders, mut out.own.items)
+    bind.Pack.pack(input.form.open, mut out.own.items)
+    let Option.Some(raw) = cs.output(blood.query.member_product(id, .Check), blood_core.Facet.TypedCore)? else {
+        return ConeDefRead { label: label.clone(), refused: "`$label` has no checked form" }
+    }
+    let core = blood.query.decode_answer<blood.query.CheckCore>(raw.view_of())
+        ?? return ConeDefRead { label: label.clone(), refused: "`$label` has a damaged checked form" }
+    let settled: Vec<Option<blood.ingest.Lineage>> = []
+    match core.types {
+        .Header { witness_impls, .. } => {
+            out.own.push(0)
+            for lin in witness_impls { out.loose.push(blood.query.as_id(lin)) }
+        }
+        .Checked { cfg, ops, step_cfg, body_kind, impl_written_ops, closing, slot_lineages, witness_impls, .. } => {
+            out.own.push(1)
+            bind.Pack.pack(blood.cone.bare_cfg(cfg.clone(), self_mark), mut out.own.items)
+            bind.Pack.pack(ops.len(), mut out.own.items)
+            for g in ops { bind.Pack.pack(blood.cone.bare_cfg(g.clone(), self_mark), mut out.own.items) }
+            match step_cfg {
+                .None => out.own.push(0)
+                .Some(g) => { out.own.push(1); bind.Pack.pack(blood.cone.bare_cfg(g.clone(), self_mark), mut out.own.items) }
+            }
+            bind.Pack.pack(body_kind, mut out.own.items)
+            bind.Pack.pack(impl_written_ops, mut out.own.items)
+            bind.Pack.pack(closing, mut out.own.items)
+            settled = slot_lineages.clone()
+            for lin in witness_impls { out.loose.push(blood.query.as_id(lin)) }
+        }
+    }
+    bind.Pack.pack(settled.len(), mut out.own.items)
+    for i in 0..settled.len() {
+        match settled[i] {
+            .Some(lin) => { out.own.push(1); out.refs.push(blood.query.as_id(lin)) }
+            .None => {
+                if i >= input.targets.len() { return ConeDefRead { label: label.clone(), refused: "`$label` names a definition that has no lineage to follow" } }
+                out.own.push(0)
+            }
+        }
+    }
+    bind.Pack.pack(input.targets.len(), mut out.own.items)
+    for i in 0..input.targets.len() {
+        // A slot with no use is a method a dot call might have chosen and did not.
+        if i < input.form.slots.len() && input.form.slots[i].pack_bits() == 0 { out.own.push(0); continue }
+        match input.targets[i] {
+            .Follow { lineage } => { out.own.push(1); out.refs.push(blood.query.as_id(lineage)) }
+            .Pinned { .. } => {
+                if !(i < settled.len() && settled[i] is .Some(_)) { return ConeDefRead { label: label.clone(), refused: "`$label` names a definition by its hash alone" } }
+                out.own.push(2)
+            }
+        }
+    }
+    let Option.Some(row) = cs.contract_row(id)? else { return ConeDefRead { label: label.clone(), refused: "`$label` has no signature" } }
+    bind.Pack.pack(row.edges.len(), mut out.own.items)
+    for edge in row.edges {
+        match edge {
+            .Some(lin) => { out.own.push(1); out.refs.push(blood.query.as_id(lin)) }
+            .None => out.own.push(0)
+        }
+    }
+    out
+}
+
+/// Read `roots` and all they name, breadth first. `ids[n]` is the definition `reads[n]` describes.
+/// Every name in a read is in `ids`.
+priv struct ConeDefWalk {
+    priv ids: Vec<blood_core.DefId> = []
+    priv node_of: Map<blood_core.DefId, u64> = Map.new()
+    priv reads: Vec<ConeDefRead> = []
+}
+
+priv fn ConeDefWalk.node(mut w: ConeDefWalk, id: blood_core.DefId) -> u64 {
+    if w.node_of.lookup(id) is .Some(n) { return n }
+    let n = w.ids.len()
+    w.ids.push(id)
+    w.node_of.insert(id, n)
+    n
+}
+
+/// Read every definition queued so far in `cs`, queueing what each names. One that cannot be read
+/// is kept with the reason, so that it costs only itself and what names it.
+priv fn ConeDefWalk.read_queued(mut w: ConeDefWalk, mut cs: blood.query.QuerySession) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let end = w.ids.len()
+    for n in w.reads.len()..end {
+        let read = cone_def_read(mut cs, w.ids[n])?
+        for id in read.refs { let _ = w.node(id) }
+        for id in read.loose { let _ = w.node(id) }
+        w.reads.push(read)
+    }
+}
+
+priv fn ConeDefWalk.hashes(w: ConeDefWalk) -> Vec<Result<blood.Hash, u64>> fails { blood.cone.Gap } {
+    let nodes: Vec<blood.cone.DefNode> = []
+    for read in w.reads {
+        let refs: Vec<u64> = [w.node_of.lookup(id) ?? fail blood.cone.Gap { reason: "a definition was not read" } for id in read.refs]
+        let loose: Vec<u64> = [w.node_of.lookup(id) ?? fail blood.cone.Gap { reason: "a definition was not read" } for id in read.loose]
+        nodes.push(blood.cone.DefNode { own: read.own.clone(), refs, loose, unread: read.refused != "" })
+    }
+    blood.cone.def_hashes(nodes)?
+}
+
+/// Why node `n` has no hash, when `cause` is the node it reaches that could not be read.
+priv fn ConeDefWalk.why(w: ConeDefWalk, n: u64, cause: u64) -> str {
+    let read = w.reads[cause]
+    if n == cause { "no definition hash: ${read.refused}" }
+    else if read.label == "" { "no definition hash: it needs a definition that has none: ${read.refused}" }
+    else { "no definition hash: it needs `${read.label}`, which has none: ${read.refused}" }
+}
+
+/// Check what the walk reaches, extending one read-only session while it allows it.
+priv fn cone_def_walk(
+    mut owner: blood.store_v2.Session,
+    disk: blood.drive_core.Disk,
+    lib: QueryStd,
+    sites: ImportSites,
+    staged: bool,
+    records: u64,
+    request: blood.query.QueryRequest,
+    mut w: ConeDefWalk,
+    fmt: blood.diag.RenderFormat,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    loop {
+        if w.reads.len() == w.ids.len() { break }
+        let checking = request.clone()
+        checking.scope = .Roots(cone_def_products(w.ids.view_of()))
+        prof_k2_attach_std_proofs(disk, lib, sites, staged, mut checking)
+        let cs = try { blood.query.QuerySession.inspect(owner.clone(), checking)? } catch { fault => return .Err(qv2_b2b_qfault(fault, fmt)) }
+        defer cs.close()
+        loop {
+            if !cs.is_clean() { return .Err(cone_verdict(mut cs, sites, records, checking, fmt)) }
+            try { w.read_queued(mut cs)? } catch { fault => return .Err(qv2_b2b_qfault(fault, fmt)) }
+            if w.reads.len() == w.ids.len() { break }
+            let extra = cone_def_products(w.ids[w.reads.len()..w.ids.len()])
+            let more = checking.clone()
+            more.scope = .Roots(extra.clone())
+            let extended = try { cs.inspect_more(extra, more)? } catch { fault => return .Err(qv2_b2b_qfault(fault, fmt)) }
+            if !extended { break }
+        }
+    }
+    .Ok(())
+}
+
+/// Give each of `defs` its `def1:` in `report`: on the row it already has, else on a new row. One
+/// that cannot be hashed is listed as skipped with the reason.
+priv fn cone_def_rows(
+    defs: Vec<ConeDef>,
+    mut owner: blood.store_v2.Session,
+    disk: blood.drive_core.Disk,
+    lib: QueryStd,
+    sites: ImportSites,
+    staged: bool,
+    records: u64,
+    request: blood.query.QueryRequest,
+    mut report: ConeReport,
+    fmt: blood.diag.RenderFormat,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if defs.len() == 0 { return .Ok(()) }
+    let w = ConeDefWalk {}
+    for d in defs { let _ = w.node(d.id) }
+    if cone_def_walk(mut owner, disk, lib, sites, staged, records, request, mut w, fmt) is .Err(refused) { return .Err(refused) }
+    let hashes = try { w.hashes()? } catch {
+        blood.cone.Gap { reason } => return .Err(cone_error("cone_gap", "no definition hash: $reason", fmt))
+    }
+    let row_of = Map.new<str, u64>()
+    for i in 0..report.cones.len() { row_of.insert_str_view(report.cones[i].name, i) }
+    let gap = ""
+    for d in defs {
+        let label = cone_label(d.name)
+        let n = w.node_of.lookup(d.id) ?? 0
+        match hashes[n] {
+            .Err(cause) => {
+                let why = w.why(n, cause)
+                if gap == "" { gap = "`$label` has $why" }
+                report.skipped.push(ConeSkip { name: label, reason: why })
+            }
+            .Ok(hash) => {
+                let text = blood.cone.def_text(hash)
+                if row_of.get_cloned(label) is .Some(i) { report.cones[i].def = text }
+                else { report.cones.push(ConeRow { name: label, kind: d.kind.clone(), def: text }) }
+            }
+        }
+    }
+    // One definition without a hash must not cost the others. It is an error only when none has one.
+    if report.cones.len() == 0 && gap != "" { return .Err(cone_error("cone_gap", gap, fmt)) }
+    .Ok(())
+}

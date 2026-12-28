@@ -1,4 +1,7 @@
-/// `blood cone TARGET...`: the cone identity of functions, tests and entries.
+/// `blood cone TARGET...`: the cone identity of functions, tests and entries, with the hash of
+/// each definition as written (see cone_defs.blood). A generic function, or one whose caller
+/// supplies a layer, has only the second. With `--defs` every function, test, impl and layer gets
+/// that one and nothing is compiled.
 ///
 /// A target is what `blood profile --prove` accepts: a dotted name, a file, a directory or a
 /// package. Each root is closed alone, exactly as it would be linked, so the cone printed for a
@@ -9,12 +12,13 @@ namespace blood.drive;
 
 /// `binary` is the file `--binary` names, `claim` what its record says once read, and `target` the
 /// triple it was built for when that is not this host.
-pub struct ConeRequest { pub targets: Vec<str>, pub compare: Option<str> = .None, pub binary: str = "", target: str = "", claim: Option<blood.cone.Record> = .None }
+pub struct ConeRequest { pub targets: Vec<str>, pub compare: Option<str> = .None, pub binary: str = "", pub defs: bool = false, target: str = "", claim: Option<blood.cone.Record> = .None }
 
 /// One identified root. `cone` is what running it depends on; `code` leaves out the runtime and
-/// the C it links, so two functions with one `code` are the same function under two names.
+/// the C it links, so two functions with one `code` are the same function under two names. `def` is
+/// the hash of the definition as written. A row has all three, or `def` alone.
 @derive(std.Json)
-priv struct ConeRow { name: str, kind: str, cone: str, code: str }
+priv struct ConeRow { name: str, kind: str, cone: str = "", code: str = "", def: str = "" }
 
 /// A definition the target names that has no cone of its own, and why.
 @derive(std.Json)
@@ -30,8 +34,6 @@ priv struct ConeCandidate { priv name: blood_core.DefName, priv id: blood_core.D
 /// none, which only a comparison goes on from.
 priv struct ConeGroup { priv names: Vec<blood_core.DefName>, priv native: Option<blood.Hash>, priv unread: str = "" }
 
-priv const CONE_GENERIC: str = "generic: each instance has its own cone"
-priv const CONE_OPEN: str = "open: its caller chooses the layers it runs with"
 priv const CONE_NOT_CODE: str = "not a function or test"
 priv const CONE_INTRINSIC: str = "intrinsic: the compiler supplies its code"
 
@@ -44,12 +46,13 @@ priv fn cone_label(name: blood_core.DefName) -> str { blood.declared_join(name.n
 priv fn cone_render(report: ConeReport, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
     if fmt is .Json { return blood.diag.Rendered.json(report, 0) }
     let out = ""
-    for row in report.cones { out.push("${row.cone}  ${row.name}\n") }
+    for row in report.cones { out.push("${if row.cone == "" { row.def } else { row.cone }}  ${row.name}\n") }
     for skip in report.skipped { out.push("${"-".repeat(70)}  ${skip.name} (${skip.reason})\n") }
     blood.diag.Rendered { text: move out, code: 0 }
 }
 
-/// Sort the named definitions into roots to close and definitions that have no cone.
+/// Sort the named definitions into roots to close, definitions to hash as written, and others.
+/// With `defs_only` nothing is closed.
 priv fn cone_candidates(
     mut owner: blood.store_v2.Session,
     names: Vec<blood_core.DefName>,
@@ -57,12 +60,15 @@ priv fn cone_candidates(
     ids: Map<blood_core.DefName, blood_core.DefId>,
     params: Map<blood_core.InputKey, Vec<u8>>,
     mut skipped: Vec<ConeSkip>,
+    mut defs: Vec<ConeDef>,
+    defs_only: bool,
 ) -> Result<Vec<ConeCandidate>, str> needs { std.sys.Fs } {
     let out: Vec<ConeCandidate> = []
     for name in names {
         let label = cone_label(name)
         let .Some(id) = ids.lookup(name) else { skipped.push(ConeSkip { name: label, reason: CONE_NOT_CODE }); continue }
         if tests.contains(name) {
+            if defs_only { defs.push(ConeDef { name: name.clone(), id, kind: "test" }); continue }
             out.push(ConeCandidate { name: name.clone(), id, is_test: true, needs_check: false })
             continue
         }
@@ -81,9 +87,24 @@ priv fn cone_candidates(
             blood.drive_core.Corrupt => return .Err("a stored definition is corrupt")
         }
         let reason = match def {
+            .Some(blood.Def { kind: .Impl { .. }, .. }) if defs_only => {
+                defs.push(ConeDef { name: name.clone(), id, kind: "impl" })
+                ""
+            }
+            .Some(blood.Def { kind: .Layer { .. }, .. }) if defs_only => {
+                defs.push(ConeDef { name: name.clone(), id, kind: "layer" })
+                ""
+            }
             .Some(blood.Def { kind: .Fn { func }, .. }) => {
-                if func.intrinsic is .Some { CONE_INTRINSIC }
-                else if func.type_params.len() != 0 { CONE_GENERIC }
+                if defs_only {
+                    defs.push(ConeDef { name: name.clone(), id, kind: "fn" })
+                    ""
+                }
+                else if func.intrinsic is .Some { CONE_INTRINSIC }
+                else if func.type_params.len() != 0 {
+                    defs.push(ConeDef { name: name.clone(), id, kind: "generic" })
+                    ""
+                }
                 else {
                     let wired = blood.query.entry_root_wires(func.params.len(), func.export_name is .Some)
                         && blood.query.entry_allowed(name, input.visibility, prof_k2_pkg_meta(params, name.pkg))
@@ -125,7 +146,7 @@ priv fn cone_row(prog: blood.query.ClosedBundle, name: str, group: ConeGroup, mu
 
 fn exec_cone(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, req: ConeRequest, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     if req.compare is .Some(base) { return cone_compare(inv, root, identity, req, base, mut prof)? }
-    let side = ConeSide { claim: req.claim.clone(), binary: req.binary.clone() }
+    let side = ConeSide { claim: req.claim.clone(), binary: req.binary.clone(), defs: req.defs }
     cone_read(inv, root, mut lib, identity, req.targets, mut prof, mut side)?
 }
 
@@ -176,9 +197,15 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
     if side.keep { cone_named(ids, mut side) }
 
     let report = ConeReport { cones: [], skipped: [] }
-    let candidates = match cone_candidates(mut owner, names, tests, ids, request.parameters, mut report.skipped) {
+    let defs: Vec<ConeDef> = []
+    let candidates = match cone_candidates(mut owner, names, tests, ids, request.parameters, mut report.skipped, mut defs, side.defs) {
         .Ok(value) => value
         .Err(why) => return qv2_b2b_host_fault(why, fmt)
+    }
+    let defining = request.clone()
+    if side.defs {
+        if cone_def_rows(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut report, fmt) is .Err(refused) { return refused }
+        return cone_render(report, fmt)
     }
     // Check every candidate first, so a broken program reports its errors instead of a cone.
     let products: Vec<blood_core.Product> = []
@@ -186,6 +213,7 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
         products.push(blood.query.member_product(c.id, .Check))
         if c.needs_check { products.push(blood.query.member_product(c.id, .Access)) }
     }
+    for d in defs { products.push(blood.query.member_product(d.id, .Check)) }
     let by_pkg = Map.new<str, Vec<blood_core.DefName>>()
     if products.len() != 0 {
         let checking = request.clone()
@@ -197,8 +225,9 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
         for c in candidates {
             if c.needs_check {
                 let open = try { prof_k2_access_open(mut cs, c.id)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
-                if !(open is .Some(false)) { report.skipped.push(ConeSkip { name: cone_label(c.name), reason: CONE_OPEN }); continue }
+                if !(open is .Some(false)) { defs.push(ConeDef { name: c.name.clone(), id: c.id, kind: "open" }); continue }
             }
+            defs.push(ConeDef { name: c.name.clone(), id: c.id, kind: if c.is_test { "test" } else { "fn" } })
             by_pkg.push_entry(c.name.pkg.clone(), c.name.clone())
         }
         request.workers = checking.workers
@@ -274,9 +303,11 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .Prepare)
         }
     }
+    // Before the definition hashes: a target that has no cone at all is still refused.
+    if !side.keep && report.cones.len() == 0 && gap is .Some(refused) { return refused }
+    if cone_def_rows(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut report, fmt) is .Err(refused) { return refused }
     if side.keep { cone_uncoded(mut owner, names, ids, report.skipped, mut side) }
     side.done = true
-    if !side.keep && report.cones.len() == 0 && gap is .Some(refused) { return refused }
     if side.claim is .Some(claim) { return cone_claim_verdict(claim, report.cones.view_of(), report.skipped.view_of(), side.binary, identity.image.hex(), fmt) }
     cone_render(report, fmt)
 }
@@ -294,7 +325,8 @@ priv fn cone_fault(req: ConeRequest, move out: blood.diag.Rendered) -> blood.dia
 }
 
 pub fn dispatch_cone(inv: CliInvocation, req: ConeRequest, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
-    if req.binary != "" && req.compare is .Some(_) { return cone_error("two_questions", "--binary checks one file against the source here and --compare looks at two versions of the source; ask one at a time", inv.format) }
+    if req.compare is .Some(_) && (req.binary != "" || req.defs) { return cone_compare_refusal("two_questions", "--compare looks at two versions of the source, and --binary and --defs ask other questions; ask one at a time", inv.format) }
+    if req.binary != "" && req.defs { return cone_error("two_questions", "--binary checks one file against the source here and --defs hashes the source as written; ask one at a time", inv.format) }
     if req.binary != "" && req.claim is .None { return dispatch_cone_binary(inv, req, identity, mut prof) }
     let disk = blood.drive_core.system_disk()
     try {

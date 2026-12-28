@@ -25,13 +25,13 @@ pub struct Gap { pub reason: str }
 
 /// What each digest is of. Distinct tags keep a leaf, a cycle and a program from ever colliding.
 @derive(Copy)
-priv enum Part { Unit, Const, Layout, Tree, Seed, Refine, Cycle, Member, Runtime, Root, Body, TapeRuntime, Own, Definition }
+priv enum Part { Unit, Const, Layout, Tree, Seed, Refine, Cycle, Member, Runtime, Root, Body, TapeRuntime, Own, Definition, Defn }
 
 priv fn Part.tag(p: Part) -> u8 {
     match p {
         .Unit => 1, .Const => 2, .Layout => 3, .Tree => 4, .Seed => 5,
         .Refine => 6, .Cycle => 7, .Member => 8, .Runtime => 9, .Root => 10, .Body => 11, .TapeRuntime => 12,
-        .Own => 13, .Definition => 14,
+        .Own => 13, .Definition => 14, .Defn => 15,
     }
 }
 

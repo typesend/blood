@@ -107,9 +107,11 @@ priv fn cone_claim_render(report: ConeClaimReport, text: str, fmt: blood.diag.Re
 /// What to say when `rows` are the cones of the name asked about and `claim` is what the binary
 /// at `path` says. `compiler_id` is this compiler's.
 priv fn cone_claim_verdict(claim: blood.cone.Record, rows: [ConeRow], skipped: [ConeSkip], path: str, compiler_id: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
-    if rows.len != 1 {
+    // A row without a `cone` has only the hash of what was written, which no binary claims.
+    if rows.len != 1 || rows[0].cone == "" {
         let why = if rows.len > 1 { "that name is ${rows.len} definitions; name the entry point alone, as the record does: `${claim.entry}`" }
             else if skipped.len > 0 { "`${skipped[0].name}` has no cone here: ${skipped[0].reason}" }
+            else if rows.len == 1 { "`${rows[0].name}` has no cone here: it is generic, or its caller chooses the layers it runs with" }
             else { "that names no function" }
         return cone_error("not_one_entry", why, fmt)
     }
