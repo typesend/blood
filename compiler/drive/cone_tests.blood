@@ -73,19 +73,6 @@ test "C that reads a file the cone cannot follow is refused, naming the source" 
     }
 }
 
-test "a generic function is reported as having no cone of its own" {
-    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
-        let dir = std.os.temp_dir(sse_tmp(), "cone-generic")?
-        defer { std.os.remove_all(dir) ?? () }
-        b2b_put("$dir/app", "package.blood", "Package { name: \"app\" }\n")
-        b2b_put("$dir/app", "lib.blood", "namespace app\npub fn same<T>(move x: T) -> T { x }\n")
-        let out = cone_at("$dir/app", "$dir/db", "app.same")?
-        assert out.code == 0
-        assert out.text.contains(CONE_GENERIC)
-        assert cone_at("$dir/app", "$dir/db", "app.nope")?.code == 1
-    }
-}
-
 test "a function that quotes a definition is refused, and so is its caller" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "cone-quote")?

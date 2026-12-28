@@ -24,6 +24,8 @@ priv struct ConeSide {
     /// The binary being checked and what its record claims, for `--binary` alone.
     priv claim: Option<blood.cone.Record> = .None
     priv binary: str = ""
+    /// `--defs`: hash what was written and compile nothing.
+    priv defs: bool = false
     priv functions: Vec<blood.cone.Function> = []
     /// Which targets named nothing here, by position.
     priv missing: Set<u64> = Set.new()

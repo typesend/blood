@@ -1,0 +1,197 @@
+/// `def1:` over edits to one store: what moves the hash of a generic function or of one whose
+/// caller supplies a layer, and what does not. `fork/attacks/def_*` holds the pairs that run.
+namespace blood.drive;
+
+priv fn defs_run(root: str, db: str, target: str, image: u64 = 77, defs: bool = false) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault } {
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    let lib = QueryStd {}
+    let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 1, c: 1, d: image }, "")?
+    let req = ConeRequest { targets: [target.clone()], defs }
+    exec_cone(b2b_inv(db, .Cone { req: req.clone() }), root, mut lib, id, req, mut prof)?
+}
+
+/// The `def1:` of `app.f` when `src` is the whole program, or what was printed instead.
+priv fn defs_of(dir: str, src: str, target: str = "app.f") -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault } {
+    b2b_put("$dir/app", "package.blood", "Package { name: \"app\" }\n")
+    b2b_put("$dir/app", "lib.blood", "namespace app\n$src")
+    let out = defs_run("$dir/app", "$dir/db", target)?
+    if out.code == 0 && out.text.starts_with(blood.cone.DEF_PREFIX) { out.text[0u64..70u64].clone() } else { "not a definition hash: ${out.text}" }
+}
+
+/// Whether `before` and `after` both got a hash, and two different ones.
+priv fn defs_moved(dir: str, before: str, after: str) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault } {
+    let a = defs_of(dir, before)?
+    let b = defs_of(dir, after)?
+    a.starts_with(blood.cone.DEF_PREFIX) && b.starts_with(blood.cone.DEF_PREFIX) && a != b
+}
+
+/// What is printed for `app.f` when the package at `$dir/app` is in a workspace with `std`.
+priv fn defs_quoting(dir: str, src: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault } {
+    b2b_put("$dir/app", "lib.blood", "namespace app\n$src")
+    defs_run(dir, "$dir/db", "app.f")?.text.clone()
+}
+
+priv const DEFS_TRAITS: str = "pub trait Loud { fn say(x: Self) -> str }
+pub trait Quiet { fn say(x: Self) -> str }
+impl Loud for u64 { fn say(x: Self) -> str { \"LOUD\" } }
+impl Quiet for u64 { fn say(x: Self) -> str { \"quiet\" } }
+"
+
+test "a generic function nothing calls has a definition hash that names do not move" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "defn-names")?
+        defer { std.os.remove_all(dir) ?? () }
+        let head = "pub trait Name { fn name(x: Self) -> str }\n"
+        let base = defs_of(dir, "${head}pub fn f<A: Name, B: Name>(a: A, b: B) -> str { let held = a.name()\n held }\n")?
+        assert base.starts_with(blood.cone.DEF_PREFIX)
+        assert defs_run("$dir/app", "$dir/db", "app.nope")?.code == 1
+        let renamed = defs_of(dir, "$head\n/// Says one.\npub fn g<Left: Name, Right: Name>(x: Left, y: Right) -> str {\n    // kept\n    let kept = x.name()\n    kept\n}\n", "app.g")?
+        assert renamed == base
+        let other = defs_of(dir, "${head}pub fn f<A: Name, B: Name>(a: A, b: B) -> str { let held = b.name()\n held }\n")?
+        assert other.starts_with(blood.cone.DEF_PREFIX)
+        assert other != base
+        let helped = "pub fn f<T>(t: T, n: u64) -> u64 { helper(n) }\nfn helper(n: u64) -> u64 { n + 1 }\n"
+        let before = defs_of(dir, helped)?
+        assert before.starts_with(blood.cone.DEF_PREFIX)
+        assert defs_of(dir, "pub fn f<T>(t: T, n: u64) -> u64 { aid(n) }\nfn aid(n: u64) -> u64 { n + 1 }\n")? == before
+    }
+}
+
+test "what a generic body resolves, and what it leaves to its caller, are in its definition hash" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "defn-moves")?
+        defer { std.os.remove_all(dir) ?? () }
+        let bound = "pub fn f<T: Loud>(x: T) -> str { x.say() }\n"
+        assert defs_moved(dir, "$DEFS_TRAITS$bound", "${DEFS_TRAITS}pub fn f<T: Quiet>(x: T) -> str { x.say() }\n")?
+        let greet = "pub trait Greet { fn hi(x: Self) -> u64 { 1 } }\npub fn f<T: Greet>(x: T) -> u64 { x.hi() }\n"
+        assert defs_moved(dir, greet, "pub trait Greet { fn hi(x: Self) -> u64 { 2 } }\npub fn f<T: Greet>(x: T) -> u64 { x.hi() }\n")?
+        let wins = "pub trait Greet { fn hi(x: Self) -> u64 }\npub struct M { c: u64 }\nimpl Greet for M { fn hi(x: Self) -> u64 { 1 } }\npub fn f<T>(t: T, m: M) -> u64 { m.hi() }\n"
+        assert defs_moved(dir, wins, "${wins}pub fn M.hi(m: M) -> u64 { 2 }\n")?
+        let limit = "pub fn f<T>(t: T, n: u64) -> bool { n > LIMIT }\n"
+        assert defs_moved(dir, "pub const LIMIT: u64 = 3\n$limit", "pub const LIMIT: u64 = 7\n$limit")?
+        let both = "pub fn f<T>(t: T, n: u64) -> u64 { if n == 0 { 1 } else { g(t, n - 1) } }\n"
+        assert defs_moved(dir,
+            "${both}pub fn g<T>(t: T, n: u64) -> u64 { if n == 0 { 2 } else { f(t, n - 1) } }\n",
+            "${both}pub fn g<T>(t: T, n: u64) -> u64 { if n == 0 { 3 } else { f(t, n - 1) } }\n")?
+        let group = "pub fn even(n: u64) -> u64 { if n == 0 { 1 } else { odd(n - 1) } }\npub fn odd(n: u64) -> u64 { if n == 0 { K } else { even(n - 1) } }\npub fn f<T>(t: T, n: u64) -> u64 { even(n) }\n"
+        assert defs_moved(dir, "pub const K: u64 = 2\n$group", "pub const K: u64 = 3\n$group")?
+    }
+}
+
+test "a function whose caller supplies a layer has a definition hash" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "defn-open")?
+        defer { std.os.remove_all(dir) ?? () }
+        let log = "pub service Log { fn low() -> u64\n fn high() -> u64 }\n"
+        assert defs_moved(dir,
+            "${log}pub fn f() -> u64 needs { Log } { Log.low() }\n",
+            "${log}pub fn f() -> u64 needs { Log } { Log.high() }\n")?
+        // Two services of one shape are still two: the caller supplies a different layer to each.
+        let twins = "pub service A { fn x() -> u64 }\npub service B { fn x() -> u64 }\n"
+        assert defs_moved(dir,
+            "${twins}pub fn f() -> u64 needs { A } { A.x() }\n",
+            "${twins}pub fn f() -> u64 needs { B } { B.x() }\n")?
+    }
+}
+
+test "a definition hash is of what was written, not of the compiler that read it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "defn-image")?
+        defer { std.os.remove_all(dir) ?? () }
+        b2b_put("$dir/app", "package.blood", "Package { name: \"app\" }\n")
+        b2b_put("$dir/app", "lib.blood", "namespace app\npub fn f<T>(t: T, n: u64) -> u64 { n + 1 }\n")
+        let one = defs_run("$dir/app", "$dir/db", "app.f")?
+        let other = defs_run("$dir/app", "$dir/other-db", "app.f", 78)?
+        assert one.code == 0
+        assert one.text.starts_with(blood.cone.DEF_PREFIX)
+        assert other.text == one.text
+    }
+}
+
+test "a definition hash is of the C symbol named, not of the C linked" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "defn-c")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", ffi: Ffi { symbols: [\"magic\", \"spare\"], common: Link { c_sources: [\"m.c\"] } } }\n")
+        let src = "namespace app\nextern service C { fn magic() -> i32 = \"magic\" }\npub fn f<T>(t: T) -> i32 needs { C } { C.magic() }\n"
+        b2b_put(root, "lib.blood", src)
+        b2b_put(root, "m.c", "int magic(void) { return 1; }\nint spare(void) { return 3; }\n")
+        let base = defs_run(root, "$dir/db", "app.f")?
+        assert base.code == 0
+        assert base.text.starts_with(blood.cone.DEF_PREFIX)
+        b2b_put(root, "m.c", "int magic(void) { return 2; }\nint spare(void) { return 3; }\n")
+        assert defs_run(root, "$dir/db", "app.f")?.text == base.text
+        b2b_put(root, "lib.blood", "namespace app\nextern service C { fn magic() -> i32 = \"spare\" }\npub fn f<T>(t: T) -> i32 needs { C } { C.magic() }\n")
+        let resymboled = defs_run(root, "$dir/db", "app.f")?
+        assert resymboled.text.starts_with(blood.cone.DEF_PREFIX)
+        assert resymboled.text != base.text
+    }
+}
+
+test "a function with a cone carries its definition hash beside it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "defn-beside")?
+        defer { std.os.remove_all(dir) ?? () }
+        b2b_put("$dir/app", "package.blood", "Package { name: \"app\" }\n")
+        b2b_put("$dir/app", "lib.blood", "namespace app\npub fn plain(n: u64) -> u64 { n + 1 }\n")
+        let plain = defs_run("$dir/app", "$dir/db", "app.plain")?
+        let written = defs_run("$dir/app", "$dir/db", "app.plain", 77, true)?
+        assert plain.code == 0 && plain.text.starts_with(blood.cone.CONE_PREFIX)
+        assert written.text.starts_with(blood.cone.DEF_PREFIX)
+    }
+}
+
+test "`--defs` hashes every function, impl and layer, and says what each row is" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "defn-all")?
+        defer { std.os.remove_all(dir) ?? () }
+        b2b_put("$dir/app", "package.blood", "Package { name: \"app\" }\n")
+        let src = "namespace app\npub trait Greet { fn hi(x: Self) -> u64 }\npub struct M { c: u64 }\nimpl Greet for M { fn hi(x: Self) -> u64 { 1 } }\npub service Log { fn low() -> u64 }\npub layer Quiet: Log { fn low() -> u64 { 0 } }\npub fn plain(n: u64) -> u64 { helper(n) }\nfn helper(n: u64) -> u64 { n + 1 }\n"
+        b2b_put("$dir/app", "lib.blood", src)
+        let all = defs_run("$dir/app", "$dir/db", "app", 77, true)?
+        std.r#test.assert_msg(all.code == 0, all.text)
+        for name in ["app.plain", "app.helper", "app.Quiet", "Greet_for_M"] { assert all.text.contains(name) }
+        let hashed = 0u64
+        for line in all.text.split("\n") { if line.starts_with(blood.cone.DEF_PREFIX) { hashed += 1 } }
+        assert hashed == 4
+        // A function's own row carries the same hash whatever else was asked for.
+        let one = defs_run("$dir/app", "$dir/db", "app.plain", 77, true)?
+        assert all.text.contains(one.text.trim())
+        b2b_put("$dir/app", "lib.blood", src.replace("fn hi(x: Self) -> u64 { 1 }", "fn hi(x: Self) -> u64 { 2 }"))
+        let edited = defs_run("$dir/app", "$dir/db", "app", 77, true)?
+        assert edited.code == 0
+        assert edited.text.contains(one.text.trim())
+        assert edited.text != all.text
+    }
+}
+
+test "a quote's definition hash does not move when the store numbers its definitions another way" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "defn-quote")?
+        defer { std.os.remove_all(dir) ?? () }
+        // Quoting needs the real `std`, which the little packages above do without.
+        let copied = std.sys.Process.run_status(std.sys.argv_command(["cp", "-R", "std", "$dir/std"]))?
+        assert copied.status is .Code(0)
+        b2b_put(dir, "workspace.blood", "Workspace { members: [\"std\", \"app\"] }\n")
+        let quoted = "pub fn helper(x: u64) -> u64 { x + 1 }\npub fn f<T>(t: T, mut b: std.meta.Builder) -> std.meta.Expr { quote { helper(1u64) } }\n"
+        b2b_put("$dir/app", "package.blood", "Package { name: \"app\" }\n")
+        let base = defs_quoting(dir, quoted)?
+        std.r#test.assert_msg(base.starts_with(blood.cone.DEF_PREFIX), base)
+        assert defs_quoting(dir, "pub fn a1() -> u64 { 1 }\npub fn a2() -> u64 { 2 }\n$quoted")? == base
+        let edited = defs_quoting(dir, quoted.replace("x + 1", "x + 2"))?
+        assert edited.starts_with(blood.cone.DEF_PREFIX) && edited != base
+    }
+}
+
+test "a definition that names an unread one has no hash, and the rest keep theirs" {
+    let nodes: Vec<blood.cone.DefNode> = [
+        blood.cone.DefNode { own: [1u8], refs: [1u64], loose: [] },
+        blood.cone.DefNode { own: [2u8], refs: [], loose: [2u64] },
+        blood.cone.DefNode { own: [], refs: [], loose: [], unread: true },
+        blood.cone.DefNode { own: [4u8], refs: [], loose: [] },
+    ]
+    let got = blood.cone.def_hashes(nodes)?
+    for n in 0..3u64 { assert got[n] is .Err(2) }
+    assert got[3] is .Ok(_)
+}
