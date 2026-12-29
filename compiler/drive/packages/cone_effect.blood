@@ -1,0 +1,340 @@
+/// What a package command means for the workspace's own code, put to [[blood.cone.effect]].
+///
+/// The workspace is copied once into a scratch directory. There this compiler reads it twice, with
+/// the old `package.lock` and with the new one: `blood check`, for whether it still compiles, and
+/// `blood hash --uses`, for what it consists of. Both readings share the compiler, `std`, the
+/// target, the path and the workspace's own files, so only the packages can make them differ. What
+/// a definition hash leaves out besides those is the C the packages link, which is compared here for
+/// this target and in cone_elsewhere.blood for the others.
+///
+/// The command has done its work by then. Nothing here changes what it did, and whatever goes wrong
+/// is an answer of "can't tell".
+namespace blood.drive;
+
+/// Exit codes of `blood pkg update --require-unaffected`, beside 1 and 2, which say that the update
+/// itself failed. 3 is also what `blood hash --compare` exits with when it can't tell.
+priv const CONE_EXIT_UNKNOWN: u8 = 3
+priv const CONE_EXIT_AFFECTED: u8 = 4
+/// How many names a list of the text report shows.
+priv const CONE_NAMES_SHOWN: u64 = 20
+priv const CONE_REASONS_SHOWN: u64 = 3
+priv const CONE_NOTHING_MOVED: str = "no package moved"
+
+/// The C one of the workspace's packages links with one lock. `outline` is the link with each
+/// locked package's directory named by the package, and `trees` the tree hash of every one in it.
+priv struct ConeLinkRead {
+    priv pkg: str
+    priv tests: bool
+    priv link: blood.drive_core.LinkSpec
+    priv outline: blood.Hash
+    priv trees: Vec<(str, str)>
+}
+
+/// The workspace read with one lock.
+priv struct ConeReading { priv uses: blood.cone.Uses, priv links: Vec<ConeLinkRead> }
+
+/// Copy `from` into the new directory `to`. Hidden directories are left out: Blood loads nothing from
+/// one, and git's and its own are large. A link is made again to where it leads, so
+/// whatever reads it finds what it would have found. `manifests` gets every `package.blood` copied.
+priv fn cone_effect_copy(from: str, to: str, mut manifests: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir(to)?
+    for entry in std.sys.Fs.list(from)? {
+        let src = "$from/${entry.name}"
+        let dst = "$to/${entry.name}"
+        match entry.kind {
+            .Dir => if !blood.drive_core.is_dot_segment(entry.name) { cone_effect_copy(src, dst, mut manifests)? }
+            .File => {
+                let _ = std.sys.Fs.copy_file(src, dst)?
+                if entry.name == "package.blood" { manifests.push(dst) }
+            }
+            .Symlink => std.sys.Fs.symlink(std.sys.Fs.resolve(src) ?? src.clone(), dst)?
+            _ => ()
+        }
+    }
+}
+
+/// `text` with the tree hash of every package of `lock` replaced by the package's name. Those found
+/// go to `trees`.
+priv fn cone_unpinned(text: str, lock: blood.drive_core.PackageLock, mut trees: Map<str, str>) -> str {
+    let out = text.clone()
+    for d in lock.deps {
+        let hex = if d.hash.starts_with("blake3:") { d.hash[7u64..d.hash.len()].clone() } else { d.hash.clone() }
+        if hex == "" || !out.contains(hex) { continue }
+        trees.insert(d.name.clone(), hex.clone())
+        out = out.replace(hex, "@${d.name}")
+    }
+    out
+}
+
+priv fn cone_link_read(pkg: str, tests: bool, link: blood.drive_core.LinkSpec, lock: blood.drive_core.PackageLock) -> ConeLinkRead {
+    let lists: Vec<Vec<str>> = [link.libs.clone(), link.lib_dirs.clone(), link.frameworks.clone(), link.ld_flags.clone()]
+    for u in link.units {
+        lists.push([u.pkg.clone(), u.name.clone(), u.root.clone()])
+        lists.push(u.sources.clone())
+        lists.push(u.include_dirs.clone())
+        lists.push(u.c_flags.clone())
+    }
+    let trees = Map.new<str, str>()
+    let named: Vec<Vec<str>> = []
+    for list in lists { named.push([cone_unpinned(x, lock, mut trees) for x in list]) }
+    let found: Vec<(str, str)> = trees.entries()
+    found.sort_by({ a, b => a.0.cmp(b.0) })
+    ConeLinkRead { pkg: pkg.clone(), tests, link: link.clone(), outline: blood.cone.definition_digest(blood_core.packed(named)), trees: found }
+}
+
+/// Whether `text` names the tree of one of the packages in `moved`.
+priv fn cone_names_tree(text: str, moved: Vec<str>) -> bool { for hex in moved { if text.contains(hex) { break true } } else { false } }
+
+/// The digest of what `link` compiles and links out of the packages in `moved`, by tree hash.
+priv fn cone_moved_native(link: blood.drive_core.LinkSpec, moved: Vec<str>) -> Result<Option<blood.Hash>, str> needs { std.os.Libc } {
+    // The digest names a flag as it is written, and one that leads into a package leads to files.
+    for f in link.ld_flags { if cone_names_tree(f, moved) { return .Err("a linker flag names a directory of a package that moved") } }
+    let part = blood.drive_core.LinkSpec { libs: link.libs.clone(), lib_dirs: link.lib_dirs.clone() }
+    for u in link.units {
+        if !cone_names_tree("${u.pkg} ${u.root}", moved) { continue }
+        for s in u.sources { part.c_sources.push(s.clone()) }
+        for d in u.include_dirs { part.include_dirs.push(d.clone()) }
+        for f in u.c_flags { part.c_flags.push(f.clone()) }
+        part.units.push(u.clone())
+    }
+    let disk = blood.drive_core.system_disk()
+    try { .Ok(blood.emit.native_cone_digest(mut disk, blood.emit.native_link_from_spec(part))?) } catch {
+        fault => .Err("cannot follow the C of a package that moved: ${k2_emit_fault_label(fault)}")
+    }
+}
+
+/// What became of the C between two readings of one package. The workspace's own C and that of a
+/// package that didn't move are the same files, so only what moved is read.
+priv fn cone_link_bearing(old: ConeLinkRead, new: ConeLinkRead) -> blood.cone.Linked needs { std.os.Libc } {
+    let out = blood.cone.Linked { pkg: new.pkg.clone(), tests: new.tests, bearing: .Unaffected }
+    if !old.outline.eq(new.outline) {
+        out.bearing = .Affected
+        out.why = "it links other C sources, libraries or flags"
+        return out
+    }
+    if old.trees == new.trees { return out }
+    let before: Vec<str> = [t.1.clone() for t in old.trees if !new.trees.contains(t)]
+    let after: Vec<str> = [t.1.clone() for t in new.trees if !old.trees.contains(t)]
+    match (cone_moved_native(old.link, before), cone_moved_native(new.link, after)) {
+        (.Ok(a), .Ok(b)) => if a != b { out.bearing = .Affected; out.why = "the C it links changed" }
+        (_, .Err(why)) => { out.bearing = .Unknown; out.why = cone_record_reason(why) }
+        (.Err(why), _) => { out.bearing = .Unknown; out.why = cone_record_reason(why) }
+    }
+    out
+}
+
+/// Read the workspace in `scratch` with `lock`, whose text is `lock_text`, into a new store `db`.
+priv fn cone_effect_read(scratch: str, lock_text: str, lock: blood.drive_core.PackageLock, db: str, exe: str) -> Result<ConeReading, str> needs { std.os.Libc } {
+    let printed = match cone_child(exe, ["hash", "--uses", "--json", "--db", db.clone()], scratch) {
+        .Ok(text) => text
+        .Err(fault) => return .Err(fault.why.clone())
+    }
+    let .Ok(report) = try std.json.decode<ConeReport>(printed) else { return .Err(CONE_CHILD_UNREADABLE) }
+    let .Some(uses) = report.uses.clone() else { return .Err(CONE_CHILD_UNREADABLE) }
+    let out = ConeReading { uses, links: [] }
+    let disk = blood.drive_core.system_disk()
+    let resolver = blood.drive_core.PkgNativeResolver.new(scratch, .None)
+    for own in out.uses.mine {
+        for tests in [false, true] {
+            let link = try { resolver.resolve(mut disk, own.path, out.uses.target, tests)? } catch {
+                err => return .Err(cone_record_reason(qv2_workspace_fault_text(err)))
+            }
+            out.links.push(cone_link_read(own.name, tests, link, lock))
+        }
+    }
+    .Ok(out)
+}
+
+/// Write `text` as the scratch workspace's lock. False when it can't be.
+priv fn cone_effect_lock(scratch: str, text: str) -> bool needs { std.os.Libc } {
+    let disk = blood.drive_core.system_disk()
+    (try blood.drive_core.disk_replace_fast(mut disk, "$scratch/package.lock", pkg_cli_bytes(text))).is_ok()
+}
+
+/// Whether the lock entry `d` is what a manifest's `source` asks for.
+priv fn cone_pin_asks(source: blood.drive_core.DepSource, d: blood.drive_core.LockedDep) -> bool {
+    let .Git { url, rev, tag, branch, version, hash, path } = source else { return true }
+    let ref = if tag != "" { "refs/tags/$tag" } else if branch != "" { "refs/heads/$branch" } else { "" }
+    ref == d.ref && path == d.path && (url == "" || url == d.url) && version == "" && hash == ""
+        && (rev == "" || d.effective_rev().starts_with(rev))
+}
+
+/// Put the manifest at `path` back to what `prior` pinned. An upgrade is often a new tag or commit
+/// written in `package.blood`, and the old lock is refused under it. What else the manifest says
+/// stays, and so does one that can't be read or edited: reading the workspace then says why.
+priv fn cone_effect_repin(path: str, prior: blood.drive_core.PackageLock) needs { std.os.Libc } {
+    let text: str = cone_record_text(path) ?? return
+    let manifest = (try pkg_read(path)).ok() ?? return
+    let out = text.clone()
+    for (deps, field) in [(manifest.deps.clone(), blood.drive_core.DepListField.Deps), (manifest.test_deps.clone(), .TestDeps)] {
+        for e in deps {
+            let .Some(d) = pkg_locked_by_name(prior, e.name) else { continue }
+            if cone_pin_asks(e.source, d) { continue }
+            let was = blood.drive_core.DepSpec { source: cone_record_dep(d).source, ..e.clone() }
+            let edited: Option<blood.drive_core.ManifestEditOutcome> = try blood.drive_core.manifest_upsert_dep(out, was, field)
+            if edited is .Some(done) { out = done.text.clone() }
+        }
+    }
+    let disk = blood.drive_core.system_disk()
+    if out != text { let _ = (try blood.drive_core.disk_replace_fast(mut disk, path, pkg_cli_bytes(out))).ok() }
+}
+
+/// The release `lock` pins Blood's own packages to, when that isn't this one. Such a lock can't be
+/// read by this compiler, and what it stands for was built by another.
+priv fn cone_other_release(lock: blood.drive_core.PackageLock) -> Option<str> {
+    for d in lock.deps {
+        if d.path == "" || !d.ref.starts_with("refs/tags/v") || !pkg_is_official_url(d.url) { continue }
+        let version = d.ref[11u64..d.ref.len()]
+        if version != blood.BLOOD_VERSION { return .Some(version.clone()) }
+    }
+    .None
+}
+
+/// Whether every package of `lock` is in the package cache.
+priv fn cone_all_cached(ws_root: str, lock: blood.drive_core.PackageLock) -> bool needs { std.os.Libc } {
+    let cache: str = (try pkg_cli_readonly_cache(ws_root, lock)).ok() ?? ""
+    for d in lock.deps { if pkg_cli_offline_manifest(cache, d.hash) is .None { break false } } else { true }
+}
+
+/// What moving from `prior` to `lock` means for the workspace at `ws_root`. `prior_text` is the
+/// text of the old lock, `None` when there was none. With `online` an old version that this machine
+/// never had, as on a new CI runner, is fetched.
+priv fn cone_effect(
+    ws_root: str,
+    prior_text: Option<str>,
+    prior: blood.drive_core.PackageLock,
+    lock_text: str,
+    lock: blood.drive_core.PackageLock,
+    exe: str,
+    online: bool,
+) -> blood.cone.Effect needs { std.os.Libc } {
+    if prior == lock { return blood.cone.effect_of(.Unaffected, CONE_NOTHING_MOVED) }
+    let .Some(before) = prior_text else { return blood.cone.effect_of(.Unknown, "there was no package.lock to compare with") }
+    if cone_other_release(prior) is .Some(version) { return blood.cone.effect_of(.Unknown, "package.lock is from Blood $version, and with another Blood every program is compiled anew") }
+    if exe == "" { return blood.cone.effect_of(.Unknown, "this compiler can't be run again") }
+    let made: str = try { blood.drive_core.scratch_work_dir("blood-pkg-effect")? } catch {
+        blood.drive_core.IoFailed { .. } => return blood.cone.effect_of(.Unknown, "cannot create a scratch directory")
+    }
+    defer { run_remove_tree_quiet(made) }
+    provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("note: checking your code with the old and the new versions") }
+    let manifests: Vec<str> = []
+    let copied: Result<str, str> = provide { std.sys.SystemFs } {
+        // The system temporary directory is reached through a link on macOS.
+        let base = std.sys.Fs.resolve(made) ?? made.clone()
+        try { cone_effect_copy(ws_root, "$base/ws", mut manifests)?; Result.Ok("$base/ws") } catch {
+            std.sys.IoError { path, kind } => Result.Err("cannot copy the workspace: $path: ${kind.message()}")
+        }
+    }
+    let scratch: str = match copied { .Ok(dir) => dir.clone(), .Err(why) => return blood.cone.effect_of(.Unknown, cone_record_reason(why)) }
+
+    if !cone_effect_lock(scratch, lock_text) { return blood.cone.effect_of(.Unknown, "cannot write into a scratch directory") }
+    let broken: Option<ConeChildFault> = match cone_child(exe, ["check", "--json", "--db", "$scratch/.blood/new"], scratch) { .Ok(_) => .None, .Err(fault) => .Some(fault) }
+    let new: Result<ConeReading, str> = if broken is .None { cone_effect_read(scratch, lock_text, lock, "$scratch/.blood/new", exe) } else { .Err("") }
+
+    if !cone_effect_lock(scratch, before) { return blood.cone.effect_of(.Unknown, "cannot write into a scratch directory") }
+    for path in manifests { cone_effect_repin(path, prior) }
+    // If it can't be, reading it says why.
+    if online && !cone_all_cached(ws_root, prior) { let _ = cone_child(exe, ["pkg", "fetch"], scratch) }
+    if broken is .Some(fault) {
+        if !fault.refused { return blood.cone.effect_of(.Unknown, "it can't be checked with the new versions: ${fault.why}") }
+        // Only code that compiled before was broken by this.
+        return match cone_child(exe, ["check", "--json", "--db", "$scratch/.blood/old"], scratch) {
+            .Ok(_) => blood.cone.effect_of(.Affected, "it no longer compiles: ${fault.why}")
+            .Err(first) => blood.cone.effect_of(.Unknown, "it doesn't compile with the old versions either: ${first.why}")
+        }
+    }
+    let old = match cone_effect_read(scratch, before, prior, "$scratch/.blood/old", exe) {
+        .Ok(reading) => reading
+        .Err(why) => return blood.cone.effect_of(.Unknown, "it can't be read with the old versions: $why")
+    }
+    let now = match new {
+        .Ok(reading) => reading
+        .Err(why) => return blood.cone.effect_of(.Unknown, "it can't be read with the new versions: $why")
+    }
+    let links: Vec<blood.cone.Linked> = []
+    for l in now.links {
+        for was in old.links { if was.pkg == l.pkg && was.tests == l.tests { links.push(cone_link_bearing(was, l)) } }
+    }
+    let out = blood.cone.effect(old.uses, now.uses, links).with_elsewhere(cone_elsewhere(ws_root, prior, lock, manifests, old.uses, now.uses))
+    for line in cone_elsewhere_lines(out.elsewhere) { out.reasons.push(line.clone()) }
+    out
+}
+
+/// Up to `CONE_NAMES_SHOWN` of `rows` under a heading; nothing when there are none.
+priv fn cone_effect_rows(mut out: str, heading: str, rows: Vec<blood.cone.Reached>) {
+    if rows.len() == 0u64 { return }
+    out.push("  $heading:\n")
+    for i in 0..std.num.min<u64>(rows.len(), CONE_NAMES_SHOWN) {
+        let r = rows[i]
+        let said: Vec<str> = []
+        if r.bearing == "unknown" { said.push("can't tell") }
+        if r.why != "" { said.push(r.why.clone()) }
+        if r.through.len() != 0u64 { said.push("through ${std.text.join(r.through, ", ")}") }
+        out.push(if said.len() == 0u64 { "    ${r.name}\n" } else { "    ${r.name} (${std.text.join(said, "; ")})\n" })
+    }
+    if rows.len() > CONE_NAMES_SHOWN { out.push("    and ${rows.len() - CONE_NAMES_SHOWN} more (`--json` lists all)\n") }
+}
+
+/// `Linux`, `Linux and Windows`.
+priv fn cone_and(names: Vec<str>) -> str {
+    if names.len() < 2u64 { return std.text.join(names, "") }
+    "${std.text.join([names[i].clone() for i in 0..names.len() - 1u64], ", ")} and ${names[names.len() - 1u64]}"
+}
+
+/// A line for each thing that changed on other platforms, with every platform it goes for.
+priv fn cone_elsewhere_lines(found: Vec<blood.cone.Elsewhere>) -> Vec<str> {
+    let where_of = Map.new<str, Vec<str>>()
+    for e in found {
+        let links = cone_and(["`$n`" for n in e.links])
+        let exports = cone_and(["`$n`" for n in e.exports])
+        if links != "" { where_of.push_entry("the C that $links ${if e.links.len() == 1u64 { "links" } else { "link" }} there changed", e.platform.clone()) }
+        if exports != "" { where_of.push_entry("C there can call a function of $exports that changed", e.platform.clone()) }
+    }
+    ["can't tell for ${cone_and(where_of.lookup(why) ?? [])}: $why" for why in where_of.keys_view()]
+}
+
+/// The answer as text: what it is, the package definitions it comes from, and what it reaches.
+/// Nothing when no package moved, which the command has said by then.
+priv fn cone_effect_text(e: blood.cone.Effect) -> str {
+    if e.reasons == [CONE_NOTHING_MOVED] { return "" }
+    // Where another platform gets another answer, each line says which one it is for.
+    let apart = e.elsewhere.len() != 0u64
+    let out = if e.target == "" || apart { "your code:\n" } else { "your code, on ${e.target}:\n" }
+    let on = if apart { " on ${e.target}" } else { "" }
+    let others = cone_elsewhere_lines(e.elsewhere)
+    let reasons: Vec<str> = [r.clone() for r in e.reasons if !others.contains(r)]
+    let why = std.text.join([reasons[i].clone() for i in 0..std.num.min<u64>(reasons.len(), CONE_REASONS_SHOWN)], "; ")
+    let used = match e.used { 0u64 => "you use no package definitions", 1u64 => "the one package definition you use didn't change", n => "none of the $n package definitions you use changed" }
+    out.push(match e.on_target {
+        "unaffected" => if why != "" { "  unaffected$on: $why\n" } else { "  unaffected$on: $used, and the C you link is the same\n" }
+        "affected" => "  affected$on: $why\n"
+        _ => "  can't tell$on: $why\n"
+    })
+    for line in others { out.push("  $line\n") }
+    if e.on_target != "unaffected" {
+        let sections = blood.cone.Comparison { changed: e.uses.changed.clone(), removed: e.uses.removed.clone(), unknown: e.uses.unknown.clone() }
+        for line in cone_upgrade_sections(sections).split("\n") { if line != "" { out.push("  $line\n") } }
+        let reached: Vec<blood.cone.Reached> = [p.clone() for p in e.programs if p.bearing != "unaffected"]
+        cone_effect_rows(mut out, "programs, ${reached.len()} of ${e.programs.len()}", reached)
+        let spared: Vec<str> = [p.name.clone() for p in e.programs if p.bearing == "unaffected"]
+        if spared.len() != 0u64 { out.push("  programs it doesn't affect: ${std.text.join(spared, ", ")}\n") }
+        cone_effect_rows(mut out, "tests, ${e.tests.len()} of ${e.test_count}", e.tests)
+        cone_effect_rows(mut out, "other definitions, ${e.others.len()} of ${e.other_count}", e.others)
+    }
+    out
+}
+
+/// `out` followed by the answer: in its text, or as `effect` in its JSON. With `gate` the exit code
+/// says it too.
+priv fn cone_effect_attach(move out: blood.diag.Rendered, e: blood.cone.Effect, gate: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let code: u8 = if !gate { out.code } else { match e.verdict { "unaffected" => out.code, "affected" => CONE_EXIT_AFFECTED, _ => CONE_EXIT_UNKNOWN } }
+    if fmt is .Json {
+        let body = out.text.trim()
+        if !body.ends_with("}") { return blood.diag.Rendered { text: out.text.clone(), code } }
+        return blood.diag.Rendered { text: "${body[0u64..body.len() - 1u64]},\"effect\":${std.json.encode(e)}}\n", code }
+    }
+    let report = cone_effect_text(e)
+    if report == "" { return blood.diag.Rendered { code, ..out } }
+    let compact: Option<str> = match out.compact_text { .Some(text) => .Some("$text$report"), .None => .None }
+    blood.diag.Rendered { text: "${out.text}$report", code, compact_text: compact }
+}

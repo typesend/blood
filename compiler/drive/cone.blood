@@ -8,13 +8,14 @@
 /// function does not depend on what else was asked for. Read-only: it never moves the store's head.
 ///
 /// `--compare REF` hashes a git commit the same way and reports what differs (`cone_compare.blood`).
+/// `--uses` reads the whole workspace instead of named targets (`cone_uses.blood`).
 ///
 /// Both refuse, with exit 2, a `--db` or `BLOOD_DB` that names another checkout's store.
 namespace blood.drive;
 
 /// `binary` is the file `--binary` names, `claim` what its record says once read, and `target` the
 /// triple it was built for when that is not this host.
-pub struct ConeRequest { pub targets: Vec<str>, pub compare: Option<str> = .None, pub binary: str = "", target: str = "", claim: Option<blood.cone.Record> = .None, defs: bool = false }
+pub struct ConeRequest { pub targets: Vec<str>, pub compare: Option<str> = .None, pub binary: str = "", target: str = "", claim: Option<blood.cone.Record> = .None, defs: bool = false, uses: bool = false }
 
 /// One identified root. `cone` is what running it depends on; `code` leaves out the runtime and
 /// the C it links, so two functions with one `code` are the same function under two names. `def` is
@@ -35,6 +36,8 @@ priv struct ConeReport {
     /// With `--defs --json`, what the package lock sidecar records (packages/cone_record.blood).
     surface: Vec<ConeSurface> = []
     linked_c: Vec<ConeSurfaceC> = []
+    /// With `--uses --json`, the workspace's own definitions and all they reach.
+    uses: Option<blood.cone.Uses> = .None
 }
 
 /// A selected definition before its access answer says whether it closes.
@@ -179,7 +182,7 @@ priv fn cone_any_hashed(report: ConeReport) -> bool {
 
 fn exec_cone(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, req: ConeRequest, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     if req.compare is .Some(base) { return cone_compare(inv, root, identity, req, base, mut prof)? }
-    let side = ConeSide { claim: req.claim.clone(), binary: req.binary.clone(), defs_only: req.defs }
+    let side = ConeSide { claim: req.claim.clone(), binary: req.binary.clone(), defs_only: req.defs, uses: req.uses }
     cone_read(inv, root, mut lib, identity, req.targets, mut prof, mut side)?
 }
 
@@ -225,6 +228,12 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
     let staged = qv2_edited_from_staged(inv.db, before, request, sites)
     let ids = Map.with_capacity<blood_core.DefName, blood_core.DefId>(entries.len())
     for e in entries { ids.insert(e.name.clone(), e.id) }
+    if side.uses {
+        return match cone_uses(root, decls.view_of(), entries, ids, mut owner, mut disk, lib, sites, staged, edits_len, request, fmt) {
+            .Ok(found) => { side.done = true; cone_uses_render(found, fmt) }
+            .Err(refused) => refused
+        }
+    }
     let tests = Set.new<blood_core.DefName>()
     for d in decls { if d.is_test { let _ = tests.insert(d.name.clone()) } }
     if side.keep { cone_named(ids, mut side) }
@@ -402,6 +411,7 @@ priv fn cone_fault(req: ConeRequest, move out: blood.diag.Rendered) -> blood.dia
 
 pub fn dispatch_cone(inv: CliInvocation, req: ConeRequest, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
     if req.compare is .Some(_) && (req.binary != "" || req.defs) { return cone_compare_refusal("two_questions", "--compare looks at two versions of the source, and --binary and --defs ask other questions; ask one at a time", inv.format) }
+    if req.uses && (req.compare is .Some(_) || req.binary != "" || req.defs || req.targets.len() != 0) { return cone_error("two_questions", "--uses reads every package of this workspace, so it takes no names and no other question", inv.format) }
     if req.binary != "" && req.defs { return cone_error("two_questions", "--binary checks one file against the source here and --defs hashes the source as written; ask one at a time", inv.format) }
     if req.binary != "" && req.claim is .None { return dispatch_cone_binary(inv, req, identity, mut prof) }
     let disk = blood.drive_core.system_disk()

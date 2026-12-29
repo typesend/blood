@@ -1,0 +1,215 @@
+/// Whether an upgrade changes the C that a package links on a platform nothing here is built for.
+///
+/// A definition hash covers the Blood for every platform, but C is compared as this target compiles
+/// it. For the others no compiler is asked. What a manifest links there is compared as written, and
+/// so are the files it can lead to: those it names, those they name in quotes or brackets, and so
+/// on. That is more than C reads there, never less. Where a name can be put together from parts it
+/// can't be followed, and then every file of the package counts, except Blood's own.
+namespace blood.drive;
+
+/// The platforms a manifest has a section for. Any other one links only the common section, which
+/// is part of each of these.
+priv const CONE_PLATFORMS: [str; 3] = ["Linux", "macOS", "Windows"]
+
+/// What makes the files C reads impossible to list from its text: assembly that reads one, and other
+/// spellings of `\` and `#`.
+priv const CONE_UNFOLLOWED: [str; 4] = [".incbin", ".include", "??/", "%:"]
+
+/// The platform `target` is one of, `""` for any without a section.
+priv fn cone_platform_of(target: str) -> str {
+    let .Ok(t) = try blood.drive_core.Target.parse(target) else { return "" }
+    match t.os() { .Linux => "Linux", .MacOs => "macOS", .Windows => "Windows", _ => "" }
+}
+
+/// What a manifest links on one platform: every list of its common section and of the platform's as
+/// written, and the folders of the package where the linker looks for libraries.
+@derive(Eq)
+priv struct ConePlatformLink { priv lists: Vec<Vec<str>> = [], priv folders: Vec<str> = [] }
+
+/// `None` when `manifest` links nothing on `platform`.
+priv fn cone_platform_link(manifest: blood.drive_core.PackageManifest, platform: str) -> Option<ConePlatformLink> {
+    let .Some(ffi) = manifest.ffi else { return .None }
+    let own = match platform { "Linux" => ffi.linux.clone(), "macOS" => ffi.macos.clone(), _ => ffi.windows.clone() }
+    if !ffi.common.has_native_code() && !own.has_native_code() { return .None }
+    let out = ConePlatformLink {}
+    for l in [ffi.common.clone(), own] {
+        for list in [l.c_sources.clone(), l.include_dirs.clone(), l.c_flags.clone(), l.libs.clone(), l.frameworks.clone(), l.lib_dirs.clone(), l.ld_flags.clone()] { out.lists.push(list.clone()) }
+        for d in l.lib_dirs { out.folders.push("${cone_plain_path(d)}/") }
+        for f in l.ld_flags { if f.starts_with("-L") { out.folders.push("${cone_plain_path(f[2u64..f.len()].clone())}/") } }
+    }
+    .Some(out)
+}
+
+priv fn cone_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' || b == '+' || b >= 0x80u8
+}
+
+/// The part of `path` that a file naming it has to end with, as [[cone_names_in]] reads one.
+priv fn cone_name_key(path: str) -> str {
+    let from = path.len()
+    while from > 0 && cone_name_byte(path.byte(from - 1)) { from -= 1 }
+    let tail: str = path[from..path.len()].clone()
+    std.text.ascii_lower_str(tail)
+}
+
+/// Every name in `text` that a quote or a bracket ends, which is how C writes a file it reads. With
+/// `anywhere` every name at all, for flags.
+priv fn cone_names_in(text: str, anywhere: bool, mut out: Set<str>) {
+    let from = 0u64
+    for at in 0..text.len() + 1 {
+        if at < text.len() && cone_name_byte(text.byte(at)) { continue }
+        let ends = anywhere || (at < text.len() && (text.byte(at) == '"' || text.byte(at) == '>'))
+        if ends && at > from {
+            let name: str = text[from..at].clone()
+            let _ = out.insert(std.text.ascii_lower_str(name))
+        }
+        from = at + 1
+    }
+}
+
+/// Whether `text` has an `#include`, `#import` or `#embed` of something other than a written name.
+priv fn cone_computed_include(text: str) -> bool {
+    let at = 0u64
+    loop {
+        at = std.text.find_byte_in(text, at, text.len(), '#')
+        if at >= text.len() { break false }
+        at += 1
+        while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t') { at += 1 }
+        let from = at
+        while at < text.len() && cone_name_byte(text.byte(at)) { at += 1 }
+        if !(text[from..at] == "include" || text[from..at] == "include_next" || text[from..at] == "import" || text[from..at] == "embed") { continue }
+        while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t') { at += 1 }
+        if at >= text.len() || !(text.byte(at) == '"' || text.byte(at) == '<') { break true }
+    }
+}
+
+/// Every file under `dir`, by its path from there.
+priv fn cone_files_under(dir: str, below: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(if below == "" { dir.clone() } else { "$dir/$below" })? {
+        let path = if below == "" { entry.name.clone() } else { "$below/${entry.name}" }
+        if entry.kind is .Dir { cone_files_under(dir, path, mut out)? } else { out.push(path) }
+    }
+}
+
+/// `path` without `.` steps, as a file's path from the package is written.
+priv fn cone_plain_path(path: str) -> str { std.text.join([s.clone() for s in path.split("/") if s != "" && s != "."], "/") }
+
+/// The files in the package at `dir` that `link` can lead to, each with its digest.
+priv fn cone_linked_files(dir: str, link: ConePlatformLink) -> Vec<(str, blood.Hash)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    cone_files_under(dir, "", mut files)?
+    files.sort()
+    let named = Set.new<str>()
+    for list in link.lists { for text in list { cone_names_in(text, true, mut named) } }
+    let out: Vec<(str, blood.Hash)> = []
+    let read = Set.new<u64>()
+    let every = false
+    loop {
+        let more = false
+        for i in 0..files.len() {
+            let path = files[i]
+            let key = cone_name_key(path)
+            let reached = key == "" || named.contains(key) || (every && !path.ends_with(".blood"))
+                || key == "module.modulemap" || key == "module.map" || key.ends_with(".gch") || key.ends_with(".pch")
+                || (for f in link.folders { if path.starts_with(f) { break true } } else { false })
+            if !reached || !read.insert(i) { continue }
+            let bytes = std.sys.Fs.read("$dir/$path")?
+            out.push((path.clone(), blood.cone.definition_digest(bytes)))
+            // A line that goes on in the next one is one line.
+            let text = std.text.from_utf8_lossy(bytes.view_of()).replace("\\\r\n", "").replace("\\\n", "")
+            cone_names_in(text, false, mut named)
+            if cone_computed_include(text) || (for w in CONE_UNFOLLOWED { if text.contains(w) { break true } } else { false }) { every = true }
+            more = true
+        }
+        if !more { break }
+    }
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+    out
+}
+
+/// One version of a package: its directory and manifest.
+priv struct ConeVersion { priv dir: str, priv manifest: blood.drive_core.PackageManifest }
+
+/// The packages of `lock` whose tree `other` doesn't pin, by name. `None` for one that can't be read.
+priv fn cone_moved_versions(cache: str, lock: blood.drive_core.PackageLock, other: blood.drive_core.PackageLock) -> Map<str, Option<ConeVersion>> needs { std.os.Libc } {
+    let kept = Set.new<str>()
+    for d in other.deps { let _ = kept.insert("${d.name} ${d.hash}") }
+    let out = Map.new<str, Option<ConeVersion>>()
+    for d in lock.deps {
+        if kept.contains("${d.name} ${d.hash}") { continue }
+        let read: Option<ConeVersion> = match pkg_cli_offline_manifest(cache, d.hash) { .Some((dir, manifest)) => .Some(ConeVersion { dir, manifest }), .None => .None }
+        out.insert(d.name.clone(), move read)
+    }
+    out
+}
+
+/// Whether the C that the package `name` links on `platform` differs between the two versions. A
+/// version that can't be read counts as another one.
+priv fn cone_differs_on(platform: str, name: str, before: Map<str, Option<ConeVersion>>, after: Map<str, Option<ConeVersion>>) -> bool needs { std.os.Libc } {
+    let sides: Vec<Option<(str, ConePlatformLink)>> = []
+    for side in [before.get_view(name), after.get_view(name)] {
+        match side {
+            // It isn't locked on this side, so it links nothing.
+            .None => sides.push(.None)
+            .Some(.None) => return true
+            .Some(.Some(v)) => sides.push(match cone_platform_link(v.manifest, platform) { .Some(link) => .Some((v.dir.clone(), link)), .None => .None })
+        }
+    }
+    match (sides[0].clone(), sides[1].clone()) {
+        (.None, .None) => false
+        (.Some((a, old)), .Some((b, new))) => {
+            if old != new { return true }
+            provide { std.sys.SystemFs } {
+                match (try cone_linked_files(a, old), try cone_linked_files(b, new)) { (.Ok(x), .Ok(y)) => x != y, _ => true }
+            }
+        }
+        _ => true
+    }
+}
+
+/// The hash of every function that a package exports to C, by package and symbol. For one without a
+/// hash it is `unread`, which each side has another of, so that it never counts as the same.
+priv fn cone_exports(side: blood.cone.Uses, unread: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for e in side.exported {
+        let def = if e.at < side.all.len() { side.all[e.at].def.clone() } else { "" }
+        out.insert("${e.pkg} ${e.symbol}", if def == "" { unread.clone() } else { def })
+    }
+    out
+}
+
+/// On which platforms other than `new.target`'s the upgrade from `prior` to `lock` changes C, or a
+/// function that C there can call back, and in which packages. `own` are the workspace's manifests:
+/// their C is the same with both locks, and can call what a package exports.
+priv fn cone_elsewhere(ws_root: str, prior: blood.drive_core.PackageLock, lock: blood.drive_core.PackageLock, own: Vec<str>, old: blood.cone.Uses, new: blood.cone.Uses) -> Vec<blood.cone.Elsewhere> needs { std.os.Libc } {
+    let cache: str = (try pkg_cli_readonly_cache(ws_root, lock)).ok() ?? ""
+    let before = cone_moved_versions(cache, prior, lock)
+    let after = cone_moved_versions(cache, lock, prior)
+    let moved: Vec<str> = [n.clone() for n in before.keys_view()]
+    for n in after.keys_view() { if !before.contains(n) { moved.push(n.clone()) } }
+    moved.sort()
+
+    let was = cone_exports(old, "old")
+    let is_now = cone_exports(new, "new")
+    let called_back = Set.new<str>()
+    for key in was.keys_view() { if was.lookup(key) != is_now.lookup(key) { let _ = called_back.insert(key.split(" ")[0].clone()) } }
+    for key in is_now.keys_view() { if !was.contains(key) { let _ = called_back.insert(key.split(" ")[0].clone()) } }
+    let callable: Vec<str> = [n.clone() for n in called_back.items_view()]
+    callable.sort()
+    let manifests: Vec<blood.drive_core.PackageManifest> = []
+    if callable.len() != 0u64 {
+        for path in own { if (try pkg_read(path)).ok() is .Some(m) { manifests.push(m) } }
+        for d in lock.deps { if pkg_cli_offline_manifest(cache, d.hash) is .Some((_, m)) { manifests.push(m) } }
+    }
+
+    let here = cone_platform_of(new.target)
+    let out: Vec<blood.cone.Elsewhere> = []
+    for platform in CONE_PLATFORMS {
+        if platform == here { continue }
+        let found = blood.cone.Elsewhere { platform: platform.clone(), links: [n.clone() for n in moved if cone_differs_on(platform, n, before, after)] }
+        let has_c = for m in manifests { if cone_platform_link(m, platform) is .Some(_) { break true } } else { false }
+        if has_c { found.exports = callable.clone() }
+        if found.links.len() + found.exports.len() != 0u64 { out.push(move found) }
+    }
+    out
+}

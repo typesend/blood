@@ -1,0 +1,78 @@
+/// Tests for `cone_elsewhere.blood`: which files of a package the C of a platform can lead to, and
+/// what differs between two versions there. `fork/upgrades` holds whole upgrades.
+namespace blood.drive;
+
+/// A manifest whose Linux section has `link`, beside C of its own for macOS.
+priv fn cw_manifest(link: str) -> blood.drive_core.PackageManifest fails { PkgFault } {
+    pkg_cli_decode_manifest("package.blood", "Package { name: \"p\", ffi: Ffi { macos: Link { c_sources: [\"mac.m\"] }, linux: Link { $link } } }", "bad")?
+}
+
+/// The files that Linux C of the package at `dir` leads to, in one line.
+priv fn cw_reached(dir: str, link: str) -> str needs { std.sys.Fs } fails { PkgFault, std.sys.IoError } {
+    let .Some(found) = cone_platform_link(cw_manifest(link)?, "Linux") else { return "nothing" }
+    std.text.join([f.0.clone() for f in cone_linked_files(dir, found)?], " ")
+}
+
+priv fn cw_put(dir: str, files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (path, text) in files {
+        std.sys.Fs.make_dir_all(std.path.parent("$dir/$path") ?? dir)?
+        std.sys.Fs.write("$dir/$path", pkg_cli_bytes(text))?
+    }
+}
+
+test "C on another platform leads to what it names, and to nothing a comment mentions" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "cone-elsewhere")?
+        defer { std.os.remove_all(dir) ?? () }
+        cw_put(dir, [
+            ("package.blood", ""), ("lib.blood", ""), ("README.md", "see x.c"), ("mac.m", ""), ("unused.h", ""),
+            ("src/x.c", "// See README.md, lib.blood and unused.h.\n#include <stdio.h>\n  #  include \"Deep.h\"\n#if __has_include(<opt.h>)\n#endif\n#define WHERE \"far.h\"\n#include \"spl\\\nit.h\"\n"),
+            ("inc/deep.h", "#embed <my data.bin>\n"), ("inc/my data.bin", "1"), ("inc/opt.h", ""), ("far.h", ""), ("split.h", ""),
+            ("vendor/lib/liby.a", "\0"), ("vendor/other/liby.a", "\0"),
+        ])?
+        assert cw_reached(dir, "c_sources: [\"src/x.c\"], include_dirs: [\"inc\"]")? == "far.h inc/deep.h inc/my data.bin inc/opt.h split.h src/x.c"
+        assert cw_reached(dir, "libs: [\"y\"], lib_dirs: [\"./vendor/lib\"]")? == "vendor/lib/liby.a"
+        assert cw_reached(dir, "ld_flags: [\"-Lvendor/lib\"]")? == "vendor/lib/liby.a"
+        assert cw_reached(dir, "c_sources: [\"mac.m\"], c_flags: [\"-DUSE=unused.h\"]")? == "mac.m unused.h"
+        assert cw_reached(dir, "include_dirs: [\"inc\"]")? == "nothing"
+    }
+}
+
+test "where a name can be put together, every file but Blood's counts" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        for (i, text) in [(0u64, "#include NAME(x)\n"), (1u64, "#\tinclude /* odd */ \"a.h\"\n"), (2u64, "asm(\".incbin \\\"a\\\"\");\n"), (3u64, "#embed DATA\n")] {
+            let dir = std.os.temp_dir("/tmp", "cone-elsewhere-$i")?
+            defer { std.os.remove_all(dir) ?? () }
+            cw_put(dir, [("lib.blood", ""), ("notes.txt", ""), ("x.c", text.clone())])?
+            assert cw_reached(dir, "c_sources: [\"x.c\"]")? == "notes.txt x.c"
+        }
+        assert !cone_computed_include("#include <a.h>\n#includes X\n#define A B\n") && cone_computed_include("#import X") && cone_computed_include("#include")
+    }
+}
+
+/// The package `p` at `dir`, with `link` for Linux.
+priv fn cw_held(dir: str, link: str) -> Map<str, Option<ConeVersion>> fails { PkgFault } {
+    let out = Map.new<str, Option<ConeVersion>>()
+    out.insert("p", .Some(ConeVersion { dir: dir.clone(), manifest: cw_manifest(link)? }))
+    out
+}
+
+test "a package differs there by what it links, by a file that leads to, and by coming or going" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let base = std.os.temp_dir("/tmp", "cone-elsewhere-two")?
+        defer { std.os.remove_all(base) ?? () }
+        for (side, header, note) in [("a", "1", "one"), ("b", "2", "two"), ("c", "1", "three")] {
+            cw_put("$base/$side", [("x.c", "#include \"k.h\"\n"), ("k.h", header.clone()), ("NOTES", note.clone()), ("mac.m", note.clone())])?
+        }
+        let link = "c_sources: [\"x.c\"]"
+        let a = cw_held("$base/a", link)?
+        assert cone_differs_on("Linux", "p", a, cw_held("$base/b", link)?)
+        assert !cone_differs_on("Linux", "p", a, cw_held("$base/c", link)?) && cone_differs_on("macOS", "p", a, cw_held("$base/c", link)?)
+        assert !cone_differs_on("Windows", "p", a, cw_held("$base/b", link)?)
+        assert cone_differs_on("Linux", "p", a, cw_held("$base/a", "$link, c_flags: [\"-DK\"]")?)
+        assert cone_differs_on("Linux", "p", a, Map.new()) && cone_differs_on("Linux", "p", Map.new(), a) && !cone_differs_on("Windows", "p", a, Map.new())
+        let unread = Map.new<str, Option<ConeVersion>>()
+        unread.insert("p", .None)
+        assert cone_differs_on("Windows", "p", a, unread) && cone_differs_on("Linux", "p", a, cw_held("$base/gone", link)?)
+    }
+}

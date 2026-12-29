@@ -547,7 +547,9 @@ priv fn exec_pkg_update(start_dir: str, req: PkgUpdateRequest, frozen: bool, off
         }
         let label = req.name ?? ""
         let rendered = pkg_cli_render_mutate("update", req.dry_run, false, lock_changed, label, "", delta, fmt, false)
-        if req.dry_run { cone_upgrade_dry_run(ws_root, prior_lock, lock, rendered, fmt) } else { rendered }
+        if !req.dry_run { return rendered }
+        let before: Option<str> = if had_lock { .Some(prior_text) } else { .None }
+        cone_upgrade_dry_run(ws_root, before, prior_lock, new_lock_text, lock, req.require_unaffected, !offline, rendered, fmt)
     } catch {
         PkgFault { why } => pkg_cli_err("update", fmt, why)
     }

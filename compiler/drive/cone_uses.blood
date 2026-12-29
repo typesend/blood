@@ -1,0 +1,168 @@
+/// `blood hash --uses`: every definition of the workspace's own packages and every one they reach
+/// in another package, each with its hash as written (see cone_defs.blood). Nothing is compiled.
+/// The text lists what is reached in other packages. The JSON has all of it with what names what,
+/// which is what [[blood.cone.effect]] compares to say what an upgrade means for the workspace.
+namespace blood.drive;
+
+/// The workspace's own packages, each with one of its files: those no lock pins, without `std`.
+priv fn cone_own_packages(decls: [V2Decl]) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for d in decls {
+        if d.path == "" || d.name.pkg == "" || d.name.pkg == "std" || blood.drive_core.pkg_external_dir(d.path) || out.contains(d.name.pkg) { continue }
+        out.insert(d.name.pkg.clone(), d.path.clone())
+    }
+    out
+}
+
+/// What `name` is called in a [[blood.cone.Use]], from its stored form.
+priv fn cone_use_kind(name: blood_core.DefName, input: blood.query.MemberInput, is_test: bool, in_test_file: bool, params: Map<blood_core.InputKey, Vec<u8>>) -> str {
+    if is_test { return "test" }
+    match blood.ingest.form_template_tag(input.form.canon) {
+        .Some(.Fn) => {
+            let runs = !in_test_file && blood.query.entry_allowed(name, input.visibility, prof_k2_pkg_meta(params, name.pkg))
+            if runs { "program" } else { "fn" }
+        }
+        .Some(.Test) => "test"
+        .Some(.Struct) => "struct"
+        .Some(.Enum) => "enum"
+        .Some(.Const) => "const"
+        .Some(.Service) => "service"
+        .Some(.Layer) => "layer"
+        .Some(.Refined) => "type"
+        .Some(.Trait) => "trait"
+        .Some(.Impl) => "impl"
+        .Some(.Bundle) => "bundle"
+        .None => "definition"
+    }
+}
+
+/// The functions that the packages of `link` export to C, each with its symbol.
+priv fn cone_exported(
+    link: blood.drive_core.LinkSpec,
+    decls: [V2Decl],
+    ids: Map<blood_core.DefName, blood_core.DefId>,
+    mut owner: blood.store_v2.Session,
+    fmt: blood.diag.RenderFormat,
+) -> Result<Vec<(str, ConeDef)>, blood.diag.Rendered> needs { std.sys.Fs } {
+    let out: Vec<(str, ConeDef)> = []
+    if link.ffi_packages.len() == 0 { return .Ok(out) }
+    for d in decls {
+        if !link.ffi_packages.contains(d.name.pkg) { continue }
+        let .Some(id) = ids.lookup(d.name) else { continue }
+        let .Ok(input) = qv2_member_form_result(mut owner, d.name, id) else { continue }
+        let def: Option<blood.Def> = try {
+            .Some(blood.ingest.hydrate_slot_def(input.form, input.targets)?)
+        } catch {
+            blood.Unsupported => .None
+            blood.drive_core.Corrupt => return .Err(cone_error("cone_gap", "a stored definition is corrupt", fmt))
+        }
+        let .Some(blood.Def { kind: .Fn { func }, .. }) = def else { continue }
+        if func.export_name is .Some(symbol) { out.push((symbol.clone(), ConeDef { name: d.name.clone(), id, kind: "fn" })) }
+    }
+    .Ok(out)
+}
+
+/// Those of them that C linked with the package can call: the ones under a name `link` lists.
+priv fn cone_called_back(link: blood.drive_core.LinkSpec, decls: [V2Decl], ids: Map<blood_core.DefName, blood_core.DefId>, mut owner: blood.store_v2.Session, fmt: blood.diag.RenderFormat) -> Result<Vec<(str, ConeDef)>, blood.diag.Rendered> needs { std.sys.Fs } {
+    if link.native_callbacks.len() == 0 { return .Ok([]) }
+    match cone_exported(link, decls, ids, mut owner, fmt) {
+        .Ok(found) => .Ok([(f.0.clone(), f.1.clone()) for f in found if link.native_callbacks.contains(f.0)])
+        .Err(refused) => .Err(refused)
+    }
+}
+
+/// Read every definition of the workspace's own packages and all they reach.
+priv fn cone_uses(
+    root: str,
+    decls: [V2Decl],
+    entries: Vec<blood_core.DefEntry>,
+    ids: Map<blood_core.DefName, blood_core.DefId>,
+    mut owner: blood.store_v2.Session,
+    mut disk: blood.drive_core.Disk,
+    lib: QueryStd,
+    sites: ImportSites,
+    staged: bool,
+    records: u64,
+    request: blood.query.QueryRequest,
+    fmt: blood.diag.RenderFormat,
+) -> Result<blood.cone.Uses, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let raw = request.parameters.get_cloned(blood.query.close_target_key()) ?? return .Err(cone_error("cone_gap", "missing target", fmt))
+    let target = blood_core.unpacked<blood.query.CloseTarget>(raw) ?? return .Err(cone_error("cone_gap", "invalid target", fmt))
+    let own = cone_own_packages(decls)
+    let out = blood.cone.Uses { target: target.triple.clone(), mine: [], all: [] }
+    let wanted: Vec<blood_core.DefId> = [e.id for e in entries if own.contains(e.name.pkg)]
+    let called: Vec<(str, str, blood_core.DefId)> = []
+    let exported = Map.new<blood_core.DefId, (str, str)>()
+    let resolver = blood.drive_core.PkgNativeResolver.new(root, .None)
+    for pkg in own.keys_view() {
+        let path = own.lookup(pkg) ?? continue
+        out.mine.push(blood.cone.Mine { name: pkg.clone(), path: path.clone() })
+        let link = try { resolver.resolve(mut disk, path, target.triple, true)? } catch {
+            err => return .Err(cone_error("cone_gap", qv2_workspace_fault_text(err), fmt))
+        }
+        match cone_exported(link, decls, ids, mut owner, fmt) {
+            .Ok(found) => for (symbol, def) in found {
+                let here = link.native_callbacks.contains(symbol)
+                if own.contains(def.name.pkg) && !here { continue }
+                wanted.push(def.id)
+                if here { called.push((pkg.clone(), symbol.clone(), def.id)) }
+                if !own.contains(def.name.pkg) { exported.insert(def.id, (def.name.pkg.clone(), symbol.clone())) }
+            }
+            .Err(refused) => return .Err(refused)
+        }
+    }
+    let (w, hashes) = match cone_def_solve(wanted, mut owner, disk, lib, sites, staged, records, request, fmt) {
+        .Ok(solved) => solved
+        .Err(refused) => return .Err(refused)
+    }
+    for (pkg, symbol, id) in called { out.called_back.push(blood.cone.CalledBack { pkg: pkg.clone(), symbol: symbol.clone(), at: w.node_of.lookup(id) ?? 0 }) }
+    for id in exported.keys_view() {
+        let (pkg, symbol) = exported.get_cloned(id) ?? continue
+        out.exported.push(blood.cone.CalledBack { pkg, symbol, at: w.node_of.lookup(id) ?? 0 })
+    }
+    let named = Map.new<blood_core.DefId, u64>()
+    for i in 0..entries.len() { named.insert(entries[i].id, i) }
+    let tests = Set.new<blood_core.DefName>()
+    let in_test_files = Set.new<blood_core.DefName>()
+    for d in decls {
+        if d.is_test { let _ = tests.insert(d.name.clone()) }
+        if blood.emit.cdylib_is_test_file(d.path) { let _ = in_test_files.insert(d.name.clone()) }
+    }
+    for n in 0..w.ids.len() {
+        let use_of = blood.cone.Use { name: w.reads[n].label.clone(), pkg: "", kind: "definition" }
+        match hashes[n] {
+            .Ok(hash) => use_of.def = blood.cone.def_text(hash)
+            .Err(cause) => use_of.why = cone_def_why(w, n, cause)
+        }
+        if named.lookup(w.ids[n]) is .Some(i) {
+            let name = entries[i].name
+            use_of.name = cone_label(name)
+            use_of.pkg = name.pkg.clone()
+            if name.pkg != "std" && qv2_member_form_result(mut owner, name, w.ids[n]) is .Ok(input) {
+                use_of.kind = cone_use_kind(name, input, tests.contains(name), in_test_files.contains(name), request.parameters)
+            }
+        }
+        // `std` is the same for whatever this is compared with, so it is named and not taken apart.
+        if use_of.pkg != "std" {
+            use_of.own = blood.cone.definition_digest(w.reads[n].own.clone()).hex()
+            use_of.refs = [w.node_of.lookup(id) ?? n for id in w.reads[n].refs]
+            use_of.loose = [w.node_of.lookup(id) ?? n for id in w.reads[n].loose]
+        }
+        out.all.push(move use_of)
+    }
+    .Ok(out)
+}
+
+/// The definitions reached outside the workspace's own packages, by name.
+priv fn cone_uses_render(uses: blood.cone.Uses, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let report = ConeReport { hashes: [], skipped: [] }
+    if fmt is .Json { report.uses = .Some(uses.clone()); return blood.diag.Rendered.json(report, 0) }
+    for u in uses.all {
+        if u.pkg == "std" || uses.owns(u.pkg) { continue }
+        if u.def == "" { report.skipped.push(ConeSkip { name: u.name.clone(), reason: u.why.clone() }) }
+        else { report.hashes.push(ConeRow { name: u.name.clone(), kind: u.kind.clone(), def: u.def.clone() }) }
+    }
+    report.hashes.sort_by({ a, b => a.name.cmp(b.name) })
+    report.skipped.sort_by({ a, b => a.name.cmp(b.name) })
+    cone_render(report, fmt)
+}

@@ -412,11 +412,9 @@ priv fn cone_def_rows(
     fmt: blood.diag.RenderFormat,
 ) -> Result<str, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     if defs.len() == 0 { return .Ok("") }
-    let w = ConeDefWalk {}
-    for d in defs { let _ = w.node(d.id) }
-    if cone_def_walk(mut owner, disk, lib, sites, staged, records, request, mut w, fmt) is .Err(refused) { return .Err(refused) }
-    let hashes = try { w.hashes()? } catch {
-        blood.cone.Gap { reason } => return .Err(cone_error("cone_gap", "no definition hash: $reason", fmt))
+    let (w, hashes) = match cone_def_solve([d.id for d in defs], mut owner, disk, lib, sites, staged, records, request, fmt) {
+        .Ok(solved) => solved
+        .Err(refused) => return .Err(refused)
     }
     let row_of = Map.new<str, u64>()
     for i in 0..report.hashes.len() { row_of.insert_str_view(report.hashes[i].name, i) }
@@ -470,11 +468,9 @@ priv fn cone_def_values(
     request: blood.query.QueryRequest,
     fmt: blood.diag.RenderFormat,
 ) -> Result<Vec<ConeWritten>, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
-    let w = ConeDefWalk {}
-    for id in wanted { let _ = w.node(id) }
-    if cone_def_walk(mut owner, disk, lib, sites, staged, records, request, mut w, fmt) is .Err(refused) { return .Err(refused) }
-    let hashes = try { w.hashes()? } catch {
-        blood.cone.Gap { reason } => return .Err(cone_error("cone_gap", "no definition hash: $reason", fmt))
+    let (w, hashes) = match cone_def_solve(wanted, mut owner, disk, lib, sites, staged, records, request, fmt) {
+        .Ok(solved) => solved
+        .Err(refused) => return .Err(refused)
     }
     let out: Vec<ConeWritten> = []
     for id in wanted {
@@ -486,3 +482,28 @@ priv fn cone_def_values(
     }
     .Ok(out)
 }
+
+/// Read `wanted` and all they name. The second list has for each node of the walk its hash, or the
+/// node that keeps it from having one.
+priv fn cone_def_solve(
+    wanted: Vec<blood_core.DefId>,
+    mut owner: blood.store_v2.Session,
+    disk: blood.drive_core.Disk,
+    lib: QueryStd,
+    sites: ImportSites,
+    staged: bool,
+    records: u64,
+    request: blood.query.QueryRequest,
+    fmt: blood.diag.RenderFormat,
+) -> Result<(ConeDefWalk, Vec<Result<blood.Hash, u64>>), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let w = ConeDefWalk {}
+    for id in wanted { let _ = w.node(id) }
+    if cone_def_walk(mut owner, disk, lib, sites, staged, records, request, mut w, fmt) is .Err(refused) { return .Err(refused) }
+    let hashes = try { w.hashes()? } catch {
+        blood.cone.Gap { reason } => return .Err(cone_error("cone_gap", "no definition hash: $reason", fmt))
+    }
+    .Ok((move w, move hashes))
+}
+
+/// Why node `n` has no hash, for one of the walk `cone_def_solve` made.
+priv fn cone_def_why(w: ConeDefWalk, n: u64, cause: u64) -> str { w.why(n, cause) }

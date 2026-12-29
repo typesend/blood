@@ -180,10 +180,12 @@ priv fn exec_self_opening(
 
 /// Whether `code` is a non-error exit status for a non-refused `cmd` (exit 0 for every verb,
 /// plus exit 1 for `blood update --check`, which reports that an update is available, and exits 1
-/// and 3 for `blood hash --compare`, which report a change or a function it can't compare).
+/// and 3 for `blood hash --compare`, which report a change or a function it can't compare, and
+/// exits 3 and 4 for `blood pkg update --require-unaffected`, which report what the update means).
 priv fn cli_exit_is_non_error(cmd: Command, code: u8) -> bool {
     code == 0u8 || (code == 1u8 && cmd is Command.Update { check: true, .. })
         || ((code == 1u8 || code == 3u8) && cmd is .Hash { req } && req.compare is .Some)
+        || ((code == CONE_EXIT_UNKNOWN || code == CONE_EXIT_AFFECTED) && cmd is .Pkg { req: .Update { req }, .. } && req.require_unaffected)
 }
 
 /// Whether `out` is a rendered `blood lint --dead` report (exit 1 when dead definitions or lint
