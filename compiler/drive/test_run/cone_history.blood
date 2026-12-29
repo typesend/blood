@@ -53,6 +53,9 @@ struct ConeHistory {
     passed: Option<ConeSighting> = .None
     /// The first failure, in another checkout if there was one.
     failed: Option<ConeSighting> = .None
+    /// A pass here of the same test with other code, if none of this code is known. When this code
+    /// failed here before, only a pass after that: then an edit made in between brought it back.
+    other_code_passed: Option<ConeSighting> = .None
     /// Whether the code is all the test depends on, apart from the computer it runs on.
     code_is_all: bool
     /// The same in words.
@@ -293,7 +296,7 @@ priv fn cone_passed_now(mut known: ConeKnown, name: str, t: ConeRan, run: Option
     known.own[at].passed = .Some(now.clone())
     known.changed = true
     if !std.mem.replace<bool>(mut known.own[at].unsettled, false) { return .None }
-    .Some(cone_history_of(t.picked, .Passed, .None, .Some(known.own[at].failed.clone()), now))
+    .Some(cone_history_of(t.picked, .Passed, ConeHistory { failed: .Some(known.own[at].failed.clone()), code_is_all: false }, now))
 }
 
 /// `t` failed `now`. Remember that, and say what the same code did before.
@@ -302,18 +305,24 @@ priv fn cone_failed_now(mut known: ConeKnown, name: str, t: ConeRan, run: Option
     let passed = known.latest_pass(t.local, run, now.checkout)
     if passed is .None { passed = team.clone() }
     let failed: Option<ConeSighting> = match cone_first_failure(known.others, run) { .Some(f) => .Some(f.failed), .None => .None }
+    // Known only if it ran: a replayed pass leaves no trace here, so the note allows for one.
+    let since: Option<u64> = .None
     let row = ConeFailure { id, name: name.clone(), local: t.local, run, failed: now.clone(), latest: now.at ?? 0, passed: passed.clone(), unsettled: true }
     known.changed = true
     match known.mine(t.local, run) {
         .Some(i) => {
-            if failed is .None && i < known.before { failed = .Some(known.own[i].failed.clone()) }
+            if failed is .None && i < known.before { failed = .Some(known.own[i].failed.clone()); since = .Some(known.own[i].latest) }
             row.failed = known.own[i].failed.clone()
             known.own[i] = row
         }
         .None => known.own.push(row)
     }
     if passed is .None && failed is .None { return .None }
-    .Some(cone_history_of(t.picked, .Failed, passed, failed, now))
+    let other_code_passed: Option<ConeSighting> = match known.own_passes.lookup(id) {
+        .Some(p) if passed is .None && !(since is .Some(at) && p.at <= at) => .Some(ConeSighting { checkout: now.checkout.clone(), at: .Some(p.at) })
+        _ => .None
+    }
+    .Some(cone_history_of(t.picked, .Failed, ConeHistory { passed, failed, other_code_passed, code_is_all: false }, now))
 }
 
 /// Where in `own` this code is.
@@ -376,10 +385,10 @@ priv enum ConeEnd { Passed, Failed }
 /// The facts, and what follows from them. The key holds the code, the compiler and the settings, so
 /// for a test Blood would remember nothing is left but the computer. For any other test only the
 /// code is known to be equal.
-priv fn cone_history_of(t: blood.runner.SelectedTest, end: ConeEnd, passed: Option<ConeSighting>, failed: Option<ConeSighting>, now: ConeSighting) -> ConeHistory {
+priv fn cone_history_of(t: blood.runner.SelectedTest, end: ConeEnd, move seen: ConeHistory, now: ConeSighting) -> ConeHistory {
     let code_is_all = t.cone.tier.cacheable() && !t.process && !t.abi.uses_fibers
-    let here = failed is .Some(f) && f.checkout == now.checkout
-    let note = match (passed, failed) {
+    let here = seen.failed is .Some(f) && f.checkout == now.checkout
+    let note = match (seen.passed, seen.failed) {
         (.Some(p), .Some(f)) => "the same code passed ${p.words(now)}, and first failed ${f.words(now)}."
         (.Some(p), .None) => "the same code passed ${p.words(now)}."
         (.None, .Some(f)) => match end {
@@ -390,16 +399,17 @@ priv fn cone_history_of(t: blood.runner.SelectedTest, end: ConeEnd, passed: Opti
     }
     if end is .Failed {
         note.push(
-            if code_is_all {
-                if passed is .Some { " No edit is the cause. The computer can be: its speed, its memory or the version of its system." }
-                else if here { " Nothing edited since then is the cause." }
+            if seen.other_code_passed is .Some(p) { " The test passed ${p.words(now)} with other code, so an edit can be the cause." }
+            else if code_is_all {
+                if seen.passed is .Some { " No edit is the cause. The computer can be: its speed, its memory or the version of its system." }
+                else if here { " Unless it passed in between, nothing edited since then is the cause." }
                 else { " Nothing that differs between the two checkouts is the cause." }
             } else if t.cone.tier is .HostEffectful || t.process {
                 " But this test can also depend on files, the clock, the network or other programs, so an edit to a file it reads can still be the cause."
             } else { " But this test can also depend on the run itself, such as its timing or its memory." }
         )
     }
-    ConeHistory { passed: passed.clone(), failed: failed.clone(), code_is_all, note: k2_sanitize_terminal_text(move note, false) }
+    ConeHistory { code_is_all, note: k2_sanitize_terminal_text(move note, false), ..seen }
 }
 
 /// `5 min ago in this checkout`.

@@ -48,6 +48,25 @@ test "changed code has no history" {
     assert ch_fail(mut known, ch_ran(.HostEffectful, "later"), ch_at("/a", 130)) is .None
 }
 
+test "code that an edit brought back is never called older than the edit" {
+    let (good, bad) = (ch_ran(.Pure, "good", "run good"), ch_ran(.Pure, "bad", "run bad"))
+    let known = ConeKnown {}
+    let _ = ch_pass(mut known, good, ch_at("/a", 100))
+    assert ch_fail(mut known, bad, ch_at("/a", 160)) is .None
+    // Undone and broken again. A replayed pass is not known here, so the note allows for one.
+    let again = ch_fail(mut known, bad, ch_at("/a", 220))
+    assert again is .Some(h) && h.other_code_passed is .None && h.note == "the same code already failed 1 min ago in this checkout. Unless it passed in between, nothing edited since then is the cause."
+    // The same, where the pass in between ran.
+    let _ = ch_pass(mut known, good, ch_at("/a", 280))
+    let back = ch_fail(mut known, bad, ch_at("/a", 340))
+    assert back is .Some(h) && h.other_code_passed == .Some(ch_at("/a", 280)) && h.note == "the same code already failed 3 min ago in this checkout. The test passed 1 min ago in this checkout with other code, so an edit can be the cause."
+    // The other checkout has the same break, and the test passed here until now.
+    let here = ConeKnown { others: known.own.clone() }
+    let _ = ch_pass(mut here, good, ch_at("/b", 280))
+    let edited = ch_fail(mut here, bad, ch_at("/b", 340))
+    assert edited is .Some(h) && h.failed == .Some(ch_at("/a", 160)) && h.other_code_passed == .Some(ch_at("/b", 280)) && !h.note.contains("Nothing that differs")
+}
+
 test "two tests of the same code that fail in one run say nothing of each other" {
     let known = ConeKnown {}
     let (one, two) = (ch_ran(.HostEffectful, "one", "run"), ch_ran(.HostEffectful, "two", "run"))
@@ -78,7 +97,7 @@ test "a failure in another checkout is said rather than one here" {
 }
 
 test "an edit is cleared only for a test that Blood would remember" {
-    let clears: Vec<str> = ["No edit is the cause", "Nothing edited since then is the cause", "Nothing that differs between the two checkouts is the cause"]
+    let clears: Vec<str> = ["No edit is the cause", "Unless it passed in between, nothing edited since then is the cause", "Nothing that differs between the two checkouts is the cause"]
     for tier in [blood.query.TestTier.Pure, .TargetPure, .Sandboxed, .HostEffectful, .RunDependent] {
         let t = ch_ran(tier, "code", "run")
         let there = ConeKnown {}
@@ -258,7 +277,7 @@ test "a run says the same in text, on a terminal and in JSON, and still fails" {
     for fmt in [blood.diag.RenderFormat.Compact, .Json] { let out = k2_render(bad, fmt); assert out.code == 1 && out.text.contains(note) }
     let doc = k2_build_test_doc(bad, false)
     assert doc is .Some
-    assert k2_render(bad, .Json).text.contains("\"same_code\":{\"passed\":{\"checkout\":\"/a\",\"at\":100},\"failed\":null,\"code_is_all\":false,")
+    assert k2_render(bad, .Json).text.contains("\"same_code\":{\"passed\":{\"checkout\":\"/a\",\"at\":100},\"failed\":null,\"other_code_passed\":null,\"code_is_all\":false,")
     let fine = k2_reduce(K2Receipt { choices: [move passed] })
     let out = k2_render(fine, .Compact)
     assert out.code == 0 && out.text.contains("note: t passed, but the same code failed 1 min ago in this checkout.\n")
