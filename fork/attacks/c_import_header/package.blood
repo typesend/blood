@@ -1,0 +1,1 @@
+Package { name: "lab", entry: "lab.main", ffi: Ffi { symbols: ["lab_magic"], common: Link { c_sources: ["m.c"] } } }

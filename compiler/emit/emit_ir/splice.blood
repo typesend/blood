@@ -1,5 +1,5 @@
 /// C/C++ language detection, phase-2 line unsplicing (including C++ raw-string preservation),
-/// comment and directive scanning, and local `#include`/`#embed` extraction for `--emit-ir`.
+/// comment and directive scanning, and local `#include`/`#import`/`#embed` extraction for `--emit-ir`.
 namespace blood.emit;
 
 @derive(Copy)
@@ -127,9 +127,11 @@ priv fn emit_is_cpp_raw_prefix(bytes: [u8], lo: u64, hi: u64) -> bool {
         || std.bytes.eq(sl, b"UR") || std.bytes.eq(sl, b"LR")
 }
 
+/// Whether `bytes[lo..hi]` is a directive that reads a file. Clang takes Objective-C's `#import` in
+/// C too, and it differs from `#include` only in reading a header once.
 priv fn emit_ir_is_include_kw(bytes: [u8], lo: u64, hi: u64) -> bool {
     let sl = bytes[lo..hi]
-    std.bytes.eq(sl, b"include") || std.bytes.eq(sl, b"embed")
+    std.bytes.eq(sl, b"include") || std.bytes.eq(sl, b"import") || std.bytes.eq(sl, b"embed")
 }
 
 priv fn emit_ir_is_cpp_raw_prefix_out(bytes: [u8], mut st: CppUnspliceState, lo: u64) -> bool {
@@ -653,7 +655,7 @@ priv fn emit_ir_scan_local_inputs(bytes: [u8], allow_raw: bool) -> Vec<NativeInp
                 if !(guard_state is .Active) { guard_state = GuardState.Invalid }
                 pos = emit_ir_skip_to_eol(bytes, kw_end, n, allow_raw)
             }
-        } else if std.bytes.eq(kw, b"include") || std.bytes.eq(kw, b"embed") {
+        } else if emit_ir_is_include_kw(bytes, dp, kw_end) {
             if !(guard_state is .Active) { guard_state = GuardState.Invalid }
             let is_res = std.bytes.eq(kw, b"embed")
             let (hit, next_pos) = emit_ir_scan_include_target(bytes, kw_end, n, is_res, allow_raw)
@@ -679,7 +681,7 @@ priv fn emit_ir_scan_local_inputs(bytes: [u8], allow_raw: bool) -> Vec<NativeInp
 
 /// Keep literal paths intact so the staging pass can resolve `..` against the owning root.
 /// Applies C/C++ phase-2 line splices, tracks comments/literals across the entire file, preserves
-/// `#include`/`#embed` header-name tokens verbatim, and tracks `#if`/`#ifdef`/`#ifndef` nesting
+/// `#include`/`#import`/`#embed` header-name tokens verbatim, and tracks `#if`/`#ifdef`/`#ifndef` nesting
 /// (exempting a leading `#ifndef GUARD` / `#define GUARD` only once confirmed to wrap the whole
 /// file without an outer `#else`/`#elif` or trailing non-comment tokens).
 priv fn emit_ir_local_inputs(bytes: [u8], allow_raw: bool) -> Vec<NativeInput> {

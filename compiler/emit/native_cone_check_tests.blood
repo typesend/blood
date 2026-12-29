@@ -64,6 +64,26 @@ test "inline assembly that reads a file is refused, wherever it is written" {
     }
 }
 
+test "a header is followed through `#import`, nested and in a folder, and counts" {
+    provide { std.os.Libc } {
+        let root = npt_scratch()?
+        defer { std.os.remove_all(root) ?? () }
+        let disk = blood.drive_core.system_disk()
+        std.os.mkdir_all("$root/sub")?
+        npt_write("$root/m.m", "#import \"w.h\"\n#import \"w.h\"\nint f(void) { return V; }\n")?
+        npt_write("$root/w.h", "#import \"sub/v.h\"\n")?
+        let link = NativeLinkSpec { c_sources: ["$root/m.m"], c_flags: ["-Wall", "-Werror"] }
+        npt_write("$root/sub/v.h", "enum { V = 1 };\n")?
+        let one = native_cone_digest(mut disk, link)?
+        npt_write("$root/sub/v.h", "enum { V = 2 };\n")?
+        let two = native_cone_digest(mut disk, link)?
+        npt_write("$root/sub/v.h", "enum { V = 1 };\n")?
+        assert one is .Some && one != two && one == native_cone_digest(mut disk, link)?
+        // Clang resolves a name written as a macro, and the walk does not.
+        assert nct_c(mut disk, root, "macro_import", "#define H \"v.h\"\n#import H", [("v.h", "#define V 1\n")])? == nct_missed(root, "macro_import", "v.h")
+    }
+}
+
 /// The refusal for `file` of package `name`, which only Clang found.
 priv fn nct_missed(root: str, name: str, file: str) -> str {
     "m.c: it reads `$root/$name/$file`, which the hash does not follow (a computed or unusual `#include` or `#embed`, or `__has_include`)"
