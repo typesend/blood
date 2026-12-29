@@ -75,7 +75,7 @@ priv struct ConePasses { priv checkout: str, priv rows: Vec<ConePass> }
 @derive(bind.Pack)
 priv struct ConeFailure {
     priv id: blood_core.DefId
-    /// For people.
+    /// For people: [[cone_flaky]] lists it.
     priv name: str
     priv local: blood.Hash
     priv run: Option<blood.Hash>
@@ -413,4 +413,42 @@ priv fn ConeSighting.words(s: ConeSighting, now: ConeSighting) -> str {
 /// A line for each test of `r` that passed although its code has failed.
 fn cone_history_passes(r: K2Receipt) -> Vec<str> {
     ["note: ${c.name} passed, but ${seen.note}" for c in r.choices if c.history is .Some(seen) && c.observation is .Some(o) && o.stop is .Complete]
+}
+
+@derive(std.Json)
+priv struct ConeFlakyTest { priv name: str, priv passed: ConeSighting, priv failed: ConeSighting }
+
+@derive(std.Json)
+priv struct ConeFlakyJson { priv ok: bool, priv tests: Vec<ConeFlakyTest> }
+
+/// `blood test --flaky`: the tests whose code has both passed and failed, latest pass first. It runs
+/// nothing, and lists every checkout's.
+fn exec_test_flaky(fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+    let tests = provide { std.sys.SystemFs } { cone_flaky(blood.drive_core.resolve_cache_root()) }
+    if fmt is .Json { return blood.diag.Rendered.json(ConeFlakyJson { ok: true, tests }, 0) }
+    let now = ConeSighting { checkout: "", at: .Some(cone_history_now()) }
+    let text = match tests.len() {
+        0 => "no test is known to have passed and failed with the same code\n"
+        1 => "1 test has passed and failed with the same code:\n"
+        n => "$n tests have passed and failed with the same code:\n"
+    }
+    for t in tests { text.push("  ${t.name}\n    passed ${t.passed.words(now)}\n    first failed ${t.failed.words(now)}\n") }
+    blood.diag.Rendered { text: k2_sanitize_terminal_text(move text, true), code: 0 }
+}
+
+priv fn cone_flaky(root: str) -> Vec<ConeFlakyTest> needs { std.sys.Fs } {
+    let known = cone_history_read(root, ConeSighting { checkout: "" }, true)
+    let listed: Set<blood.Hash> = Set.new()
+    let tests: Vec<ConeFlakyTest> = []
+    for f in known.others {
+        let passed = known.latest_pass(f.local, f.run, "")
+        if f.passed is .Some(p) { cone_later(mut passed, p) }
+        let p = passed ?? continue
+        if !listed.insert(f.run ?? f.local) { continue }
+        let failed = if cone_first_failure(known.others, f.run) is .Some(first) { first.failed } else { f.failed.clone() }
+        tests.push(ConeFlakyTest { name: f.name.clone(), passed: p, failed })
+    }
+    // cache-key: order-independent: this is a list for people
+    tests.sort_by(|a: ConeFlakyTest, b: ConeFlakyTest| -> Ordering { (b.passed.at ?? 0).cmp(a.passed.at ?? 0).then(a.name.cmp(b.name)) })
+    tests
 }
