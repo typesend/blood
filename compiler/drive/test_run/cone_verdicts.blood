@@ -29,6 +29,7 @@ namespace blood.drive;
 priv const CONE_VERDICT_DOMAIN: str = "blood.cone.verdict.v1"
 priv const CONE_DOUBT_DOMAIN: str = "blood.cone.doubt.v1"
 priv const CONE_MACHINE_DOMAIN: str = "blood.cone.machine.v1"
+priv const CONE_UNSHARED: str = "test passes not shared"
 /// Names the shared directory, or turns sharing off with `0`, `off` or `none`.
 priv const SHARED_VERDICTS_ENV: str = "BLOOD_SHARED_VERDICTS"
 /// After the directory's name: read it and leave it as it is.
@@ -67,11 +68,16 @@ priv fn cone_verdict_dir(db: str) -> Option<(str, bool)> needs { std.os.Libc } {
         }
         return .Some((dir, read_only))
     }
+    .Some((cache_subdir(cone_cache_root(db) ?? return .None, CONE_VERDICT_SUBDIRS), false))
+}
+
+/// The per-user cache root, if the store `db` is in it.
+priv fn cone_cache_root(db: str) -> Option<str> needs { std.os.Libc } {
     let root = blood.drive_core.resolve_cache_root()
     let stores = cache_subdir(root, blood.drive_core.WORKSPACE_WS_SUBDIRS)
     let disk = blood.drive_core.system_disk()
     if !(checkout_dir_key(disk, db) ?? db.clone()).starts_with("${checkout_dir_key(disk, stores) ?? stores}/") { return .None }
-    .Some((cache_subdir(root, CONE_VERDICT_SUBDIRS), false))
+    .Some(root)
 }
 
 priv fn cache_subdir(root: str, parts: [str; 2]) -> str { "$root/${parts[0]}/${parts[1]}" }
@@ -135,6 +141,13 @@ priv fn cone_verdict_key(store: ConeVerdictStore, t: blood.runner.SelectedTest, 
 
 priv fn cone_verdict_path(dir: str, key: blood.Hash) -> str { "$dir/${key.hex()}" }
 
+/// The shared pass at `path`, unless it is damaged or another key's.
+priv fn cone_verdict_read(path: str, key: blood.Hash) -> Option<ConeVerdictRow> needs { std.sys.Fs } {
+    let bytes = k2_reach_bytes_read(path, K2_VERDICT_FILE_LIMIT) ?? return .None
+    let row = k2_reach_open<ConeVerdictRow>(CONE_VERDICT_DOMAIN, bytes.view_of()) ?? return .None
+    if row.key == key { .Some(row) } else { .None }
+}
+
 /// Beside the store's own verdicts: `name` failed here and has not passed a default run since.
 priv fn cone_doubt_path(verdict_dir: str, name: str) -> str {
     "${k2_run_trim_dir(verdict_dir)}-doubts/${blood.digest(CONE_DOUBT_DOMAIN, std.bytes.of_str(name)).hex()}"
@@ -176,9 +189,7 @@ fn cone_verdict_recall(mut h: K2TestHost, t: blood.runner.SelectedTest, cone: bl
     }
     probe.cone_key = .Some(key)
     if !may_read || !can_read || (std.sys.Fs.exists(doubt) ?? true) || (std.sys.Fs.exists(key_doubt) ?? true) { return false }
-    let bytes = k2_reach_bytes_read(path, K2_VERDICT_FILE_LIMIT) ?? return false
-    let row = k2_reach_open<ConeVerdictRow>(CONE_VERDICT_DOMAIN, bytes.view_of()) ?? return false
-    if row.key != key { return false }
+    let row = cone_verdict_read(path, key) ?? return false
     let as_local = K2VerdictRow { key, name: t.name.clone(), engine: row.engine, ran: row.ran }
     if !k2_verdict_apply_row(mut probe, key, t, as_local, false) { return false }
     c.observation = std.mem.replace<Option<blood.runner.TestObservation>>(mut probe.hit, .None)
@@ -206,21 +217,23 @@ priv fn cone_verdict_settle(store: K2VerdictStore, probe: K2VerdictProbe, c: K2C
     // A cutover ran on another engine than the key names, so it stays a local fact.
     if o.cutover is .Some || (probe.pure_vm && !(o.engine is .Vm)) { return }
     let row = ConeVerdictRow { key, engine: k2_engine_code(o.engine), ran: o.ran }
-    if k2_reach_bytes_read(path, K2_VERDICT_FILE_LIMIT) is .Some(bytes)
-        && k2_reach_open<ConeVerdictRow>(CONE_VERDICT_DOMAIN, bytes.view_of()) is .Some(held) && held == row { return }
+    if cone_verdict_read(path, key) == .Some(row) { return }
     let framed = k2_pack_enveloped(CONE_VERDICT_DOMAIN, row) ?? return
     blood.host.make_cache_dir_all(shared.dir) ?? return
     let _ = CheckoutFile { path, limit: K2_VERDICT_FILE_LIMIT }.save(framed)
 }
 
 /// Say why tests ran without asking the shared store. They still ran, so this is never an error.
-priv fn cone_verdict_unshared(why: str) needs { std.os.Libc } {
-    let note = k2_sanitize_terminal_text("note: test passes not shared: $why", false)
+priv fn cone_verdict_unshared(why: str) needs { std.os.Libc } { cone_verdict_note(CONE_UNSHARED, why) }
+
+priv fn cone_verdict_note(what: str, why: str) needs { std.os.Libc } {
+    let note = k2_sanitize_terminal_text("note: $what: $why", false)
     provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(note) }
 }
 
-/// The cones of `prog`'s tests by definition. A test that has none is left out, and said.
-priv fn cone_verdict_cones(prog: blood.query.ClosedBundle, mut memo: blood.cone.Memo) -> Map<blood.ingest.Lineage, blood.Hash> needs { std.os.Libc } fails { blood.cone.Gap } {
+/// The cones of `prog`'s tests by definition. A test that has none is left out, and `without` says
+/// what that costs.
+priv fn cone_verdict_cones(prog: blood.query.ClosedBundle, mut memo: blood.cone.Memo, without: str = CONE_UNSHARED) -> Map<blood.ingest.Lineage, blood.Hash> needs { std.os.Libc } fails { blood.cone.Gap } {
     let out: Map<blood.ingest.Lineage, blood.Hash> = Map.new()
     let .Tests { cases, .. } = prog.entry else { return out }
     let units: Vec<u64> = []
@@ -241,7 +254,7 @@ priv fn cone_verdict_cones(prog: blood.query.ClosedBundle, mut memo: blood.cone.
                     blood.cone.Gap { reason } => { why = .Some(reason) }
                 }
             }
-            if why is .Some(reason) { cone_verdict_unshared(reason) }
+            if why is .Some(reason) { cone_verdict_note(without, reason) }
         }
     }
     out
