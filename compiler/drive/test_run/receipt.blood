@@ -97,6 +97,7 @@ priv fn k2_text_details(r: K2Receipt, skip_plain_passes: bool, show_notes: bool,
         }
         if c.observation is .Some(o) {
             k2_text_observation(mut text, o, strip)
+            if c.history is .Some(seen) && !(o.stop is .Complete) { text.push("  note: ${seen.note}\n") }
             if k2_replay_passed(r, c, o) {
                 let tier = match c.tier { .Some(t) => k2_tier_name(t), .None => "unknown" }
                 text.push("  NON-DETERMINISTIC (if code is unchanged): replay witness passed instead of failing (scheduler or leaked host effect; engine=${k2_engine_name(o.engine)} tier=$tier process=${c.process} tape=${c.tape} fibers=${c.fibers})\n")
@@ -172,6 +173,7 @@ priv fn k2_render_text(r: K2Receipt, compact: bool, strip: bool) -> str {
     if r.cached > 0 { text.push(" cached=${r.cached}") }
     text.push("\n")
     if r.slowest is .Some(rows) { k2_text_slowest(mut text, rows) }
+    for note in cone_history_passes(r) { text.push("${note}\n") }
     for note in r.expect_notes { text.push("${note}\n") }
     text
 }
@@ -236,6 +238,9 @@ struct K2ChoiceRow {
     observation: Option<K2ObservationRow> = .None
     cached: bool = false
     replay_passed: bool = false
+    /// What the same code did in earlier runs, when there is something to say.
+    @std.Json(omit_empty: true)
+    same_code: Option<ConeHistory> = .None
 }
 
 @derive(std.Json)
@@ -313,6 +318,7 @@ fn k2_choice_row(r: K2Receipt, c: K2Choice, strip: bool) -> K2ChoiceRow {
         observation: match c.observation { .Some(o) => .Some(k2_observation_row(o, strip)), .None => .None }
         cached: c.cached
         replay_passed
+        same_code: c.history.clone()
     }
 }
 

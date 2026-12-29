@@ -46,6 +46,8 @@ struct K2Choice {
     priv implicit_replay: bool = false
     /// The verdict cache keyed this cone: a pass here may be remembered and replayed.
     recallable: bool = false
+    /// What the same code did in earlier runs (`cone_history.blood`).
+    history: Option<ConeHistory> = .None
 }
 
 /// One freshly executed test's wall time for `blood test --slowest N`.
@@ -325,6 +327,8 @@ struct K2TestHost {
     frozen: bool = false
     offline: bool = false
     verdicts: K2Verdicts = .Off
+    /// The tests about to run, by `K2Choice.id` (`cone_history.blood`).
+    ran: Map<str, ConeRan> = Map.new()
     /// `(id, name)` pairs of cacheable tests whose batched failures plus `SkipAll`
     /// non-passing outcomes (any `!k2_default_pass` without a `replay_key` on `ReadWrite`/`WriteOnly`,
     /// and `.Failed`/`.Crash`/`.Timeout` on `RevokeOnly`) need revocation, flushed on `RevokeOnly`

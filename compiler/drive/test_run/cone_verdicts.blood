@@ -47,6 +47,9 @@ struct ConeVerdictStore {
     priv read_only: bool = false
     priv context: Option<blood.Hash>
     priv pure_context: blood.Hash
+    /// The per-user cache that remembers what each test's code did (`cone_history.blood`). It holds
+    /// paths of checkouts, so it is never the shared directory, and a store placed elsewhere has none.
+    priv history: Option<str> = .None
 }
 
 @derive(Eq, bind.Pack, Copy)
@@ -95,7 +98,7 @@ priv fn cone_verdict_store(db: str, identity: blood.emit.BinaryIdentity, target:
         .None => .None
     }
     let pure_context = cone_verdict_on_machine(k2_verdict_pure_context(identity, no_library, p, direct), stack, [])
-    .Some(ConeVerdictStore { dir, read_only, context, pure_context })
+    .Some(ConeVerdictStore { dir, read_only, context, pure_context, history: cone_cache_root(db) })
 }
 
 /// Why the folder `BLOOD_SHARED_VERDICTS` names won't work, when it won't. The run goes on: the

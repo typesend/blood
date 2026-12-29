@@ -1,0 +1,416 @@
+/// What the same code did in earlier runs, so that a failing test can say whether an edit can be to
+/// blame, and a passing one that it has failed before.
+///
+/// Read only after the tests have run, so nothing here can decide whether a test runs or how it
+/// ended. Lost, damaged or foreign files mean that less is said.
+///
+/// Every checkout has two files of its own in the per-user cache, and reads those of all others:
+/// - `v1/test-passes`: the latest pass of each test, and the code that passed;
+/// - `v1/test-failures`: the code that failed, when it first did, and its latest pass if it has one.
+///
+/// Code is known by two keys. `run` is the key a shared pass has (`cone_verdicts.blood`), made from
+/// the run hash, so it means the same in every checkout and survives a rename. `local` is Blood's own
+/// key for the test, which holds ids and paths of this checkout and says nothing in another. It
+/// costs nothing, where a run hash needs the whole program closed. A test that Blood would remember
+/// has a run hash anyway. For any other it is made only when the test fails, or when it passes while
+/// a test of that name has just failed elsewhere. The name only says where to look: what is compared
+/// is the hash. So a pass of such a test is known elsewhere only if it came after the failure.
+///
+/// Both keys leave out what such a test depends on beside its code: files, the clock, the network.
+/// An edit can change those, so for them a note never says that no edit is the cause.
+///
+/// Packages that link C are left out, for the reason they share no passes.
+namespace blood.drive;
+
+priv const CONE_PASSES_DOMAIN: str = "blood.cone.passes.v1"
+priv const CONE_FAILURES_DOMAIN: str = "blood.cone.failures.v1"
+priv const CONE_CHECKOUT_DOMAIN: str = "blood.cone.checkout.v1"
+/// Under the per-user cache root, beside the shared passes.
+priv const CONE_PASSES_SUBDIRS: [str; 2] = ["v1", "test-passes"]
+priv const CONE_FAILURES_SUBDIRS: [str; 2] = ["v1", "test-failures"]
+priv const CONE_HISTORY_FILE_LIMIT: u64 = 16_777_216
+/// The most a checkout keeps. The oldest go first.
+priv const CONE_PASSES_KEPT: u64 = 50_000
+priv const CONE_FAILURES_KEPT: u64 = 2000
+/// How many versions of one test's code are remembered as failing.
+priv const CONE_FAILURES_PER_TEST: u64 = 4
+/// For how many seconds after a failure elsewhere a test of that name gets a run hash when it passes.
+priv const CONE_FAILURE_RECENT: u64 = 3600
+priv const CONE_UNCOMPARED: str = "a test isn't compared with other checkouts"
+
+/// Where a test ended, and when.
+@derive(Eq, bind.Pack, std.Json)
+struct ConeSighting {
+    checkout: str
+    /// Seconds since 1970. `None` for a pass a team's folder holds, which doesn't say.
+    at: Option<u64> = .None
+}
+
+/// What earlier runs saw the code of one test do.
+@derive(Eq, std.Json)
+struct ConeHistory {
+    /// The latest pass.
+    passed: Option<ConeSighting> = .None
+    /// The first failure, in another checkout if there was one.
+    failed: Option<ConeSighting> = .None
+    /// Whether the code is all the test depends on, apart from the computer it runs on.
+    code_is_all: bool
+    /// The same in words.
+    note: str = ""
+}
+
+/// A test this run is about to execute, and the keys of its code.
+struct ConeRan {
+    priv picked: blood.runner.SelectedTest
+    priv local: blood.Hash
+    priv run: Option<blood.Hash>
+}
+
+@derive(bind.Pack)
+priv struct ConePass { priv id: blood_core.DefId, priv local: blood.Hash, priv run: Option<blood.Hash>, priv at: u64 }
+
+@derive(bind.Pack)
+priv struct ConePasses { priv checkout: str, priv rows: Vec<ConePass> }
+
+@derive(bind.Pack)
+priv struct ConeFailure {
+    priv id: blood_core.DefId
+    /// For people.
+    priv name: str
+    priv local: blood.Hash
+    priv run: Option<blood.Hash>
+    /// The first time.
+    priv failed: ConeSighting
+    /// When it last failed here.
+    priv latest: u64
+    /// The latest time.
+    priv passed: Option<ConeSighting> = .None
+    /// It failed after it last passed, so its next pass is worth a note. Later ones aren't.
+    priv unsettled: bool
+}
+
+/// All that is known, with this checkout's part apart.
+priv struct ConeKnown {
+    priv own: Vec<ConeFailure> = []
+    /// How many of `own` are from before this run. Two tests can have the same code, and one that fails
+    /// now says nothing about what the other did before.
+    priv before: u64 = 0
+    priv others: Vec<ConeFailure> = []
+    priv own_passes: Map<blood_core.DefId, ConePass> = Map.new()
+    /// Read only when something failed.
+    priv other_passes: Vec<ConePasses> = []
+    /// Names of the tests that failed in another checkout a moment ago.
+    priv suspects: Set<str> = Set.new()
+    /// `own` is not what the file holds.
+    priv changed: bool = false
+}
+
+/// Whether two tests of this checkout have the same code. Either key is enough.
+priv fn cone_same(local: blood.Hash, run: Option<blood.Hash>, other_local: blood.Hash, other_run: Option<blood.Hash>) -> bool {
+    local == other_local || (run is .Some && run == other_run)
+}
+
+/// The cache root this run keeps its history in, and whether it may add to it.
+priv fn cone_history_place(h: K2TestHost) -> Option<(str, bool)> {
+    let .On(store) = h.verdicts else { return .None }
+    let shared = store.cones ?? return .None
+    let root = shared.history ?? return .None
+    .Some((root.clone(), store.access.can_write()))
+}
+
+/// Note that `t`, which nothing answered, runs next. Its history is looked up once it has.
+fn cone_history_expect(mut disk: blood.drive_core.Disk, mut h: K2TestHost, mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>, id: blood_core.DefId, path: str, t: blood.runner.SelectedTest, probe: K2VerdictProbe) needs { std.os.Libc } {
+    let local = match h.verdicts {
+        .Off => return
+        .On(store) => {
+            if cone_history_place(h) is .None { return }
+            let no_c = blood.zero_hash()
+            probe.key ?? k2_verdict_key(store.context ?? (if k2_verdict_is_pure(t, no_c) { no_c } else { return }), store.pure_context, id, t, no_c)
+        }
+    }
+    let native = (try k2_native_inputs_cached(mut disk, mut h, t.target, path, mut native_memo)).ok() ?? return
+    if !k2_native_spec_is_empty(native) { return }
+    h.ran.insert(k2_def_id_text(id), ConeRan { picked: t.clone(), local, run: probe.cone_key })
+}
+
+/// Look up what the tests that just ran did before, say so on `r`, and remember what they did now.
+fn cone_history_settle(owner: blood.store_v2.Session, selection: K2Selection, mut h: K2TestHost, mut r: K2Receipt) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if h.ran.len() == 0 { return }
+    let ran = std.mem.replace<Map<str, ConeRan>>(mut h.ran, Map.new())
+    let (root, may_write) = cone_history_place(h) ?? return
+    let now = ConeSighting { checkout: h.root.clone(), at: .Some(cone_history_now()) }
+    let passed: Vec<u64> = []
+    let failed: Vec<u64> = []
+    for i in 0..r.choices.len() {
+        let c = r.choices[i]
+        if c.cached || c.refusal is .Some || !ran.contains(c.id) { continue }
+        let .Some(o) = c.observation else { continue }
+        if k2_default_pass(c, o) { passed.push(i) } else if o.stop is .Failed | .Timeout | .Crash { failed.push(i) }
+    }
+    if passed.len() == 0 && failed.len() == 0 { return }
+    let known = cone_history_read(root, now, failed.len() != 0)
+    let runs = cone_history_runs(owner, selection, h, r, ran, passed, failed, known, may_write)
+    for i in passed {
+        let c = r.choices[i]
+        let t = ran.get_view(c.id) ?? continue
+        r.choices[i].history = cone_passed_now(mut known, c.name, t, runs.lookup(c.id), now)
+    }
+    for i in failed {
+        let c = r.choices[i]
+        let t = ran.get_view(c.id) ?? continue
+        let run = runs.lookup(c.id)
+        r.choices[i].history = cone_failed_now(mut known, c.name, t, run, cone_history_team(h, run), now)
+    }
+    if !may_write { return }
+    // cache-key: order-independent: these are rows of a file and no key
+    if passed.len() != 0 { cone_history_write(root, CONE_PASSES_SUBDIRS, now.checkout, CONE_PASSES_DOMAIN, ConePasses { checkout: now.checkout.clone(), rows: cone_passes_kept(known.own_passes.values_view()) }) }
+    if known.changed { cone_history_write(root, CONE_FAILURES_SUBDIRS, now.checkout, CONE_FAILURES_DOMAIN, cone_failures_kept(known.own)) }
+}
+
+/// The shared key of each test that has one or needs one, by `K2Choice.id`.
+priv fn cone_history_runs(owner: blood.store_v2.Session, selection: K2Selection, h: K2TestHost, r: K2Receipt, ran: Map<str, ConeRan>, passed: Vec<u64>, failed: Vec<u64>, known: ConeKnown, may_hash: bool) -> Map<str, blood.Hash> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let runs: Map<str, blood.Hash> = Map.new()
+    let unhashed: Vec<blood_core.DefId> = []
+    for (rows, needed) in [(passed.view_of(), false), (failed.view_of(), true)] {
+        for i in rows {
+            let c = r.choices[i]
+            let t = ran.get_view(c.id) ?? continue
+            let id = blood.query.as_id(t.picked.cone.test_def)
+            if t.run is .Some(run) { runs.insert(c.id.clone(), run) }
+            else if known.run_of(id, t.local) is .Some(run) { runs.insert(c.id.clone(), run) }
+            else if needed || known.suspects.contains(c.name) { unhashed.push(id) }
+        }
+    }
+    if unhashed.len() == 0 || !may_hash { return runs }
+    let .On(store) = h.verdicts else { return runs }
+    let shared = store.cones ?? return runs
+    let cones = cone_history_cones(owner, selection, h, unhashed)
+    for id in unhashed {
+        let name = k2_def_id_text(id)
+        let t = ran.get_view(name) ?? continue
+        if cones.lookup(t.picked.cone.test_def) is .Some(cone) && cone_verdict_key(shared, t.picked, cone) is .Some(run) { runs.insert(name, run) }
+    }
+    runs
+}
+
+priv fn cone_history_now() -> u64 { (std.rt.wall_ns() / 1_000_000_000).to_u64() }
+
+/// The run hashes of the tests `ids`, by definition. They are asked for together, as closing one
+/// program for all takes about as long as for one. Nothing is stored, so the next run finds its own
+/// answers as it left them.
+priv fn cone_history_cones(owner: blood.store_v2.Session, selection: K2Selection, h: K2TestHost, ids: Vec<blood_core.DefId>) -> Map<blood.ingest.Lineage, blood.Hash> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let (_, digest, roster) = blood.query.test_cohort_roster(ids)
+    let product = blood.query.test_cohort_product(digest)
+    let q = selection.query.clone()
+    q.mode = .Incremental
+    q.index = .BranchGreen
+    q.scope = .Roots([product])
+    q.parameters.insert(blood.query.test_cohort_param_key(digest), roster)
+    q.copy_answers = false
+    q.cache_dir = "${k2_exec_cache_dir(h.db, h.direct)}/cohort"
+    if std.sys.Fs.exists("${k2_cache_dir(h.db)}/HEAD") ?? false { q.borrow_dir = .Some(k2_cache_dir(h.db)) }
+    let memo = blood.cone.Memo.new()
+    try {
+        let cs = k2_inspect_group(owner, selection.plan.fence, q)?
+        defer cs.close()
+        if !cs.is_clean() { return Map.new() }
+        // A test with a step budget is linked alone, so no batch holds it.
+        let rows = cs.test_manifest(product)?.rows
+        let batched: Vec<blood_core.DefId> = [blood.query.as_id(row.test_def) for row in rows if row.counted_group == 0]
+        if batched.len() == 0 { return Map.new() }
+        let batch = cs.selected_test_batch(product, batched)?
+        cone_verdict_cones(cs.closed_test_batch(batch)?, mut memo, CONE_UNCOMPARED)?
+    } catch {
+        blood.cone.Gap { reason } => { cone_verdict_note(CONE_UNCOMPARED, reason); Map.new() }
+        fault => { cone_verdict_note(CONE_UNCOMPARED, qv2_query_fault_text(fault)); Map.new() }
+    }
+}
+
+/// A pass of the same code in a folder this checkout only reads. Where it may write, its own failure
+/// has just removed the pass (`cone_verdicts.blood`).
+priv fn cone_history_team(h: K2TestHost, run: Option<blood.Hash>) -> Option<ConeSighting> needs { std.sys.Fs } {
+    let .On(store) = h.verdicts else { return .None }
+    let shared = store.cones ?? return .None
+    if !shared.read_only { return .None }
+    let key = run ?? return .None
+    let _ = cone_verdict_read(cone_verdict_path(shared.dir, key), key) ?? return .None
+    .Some(ConeSighting { checkout: shared.dir.clone() })
+}
+
+priv fn cone_history_file(root: str, parts: [str; 2], checkout: str) -> str {
+    "${cache_subdir(root, parts)}/${blood.digest(CONE_CHECKOUT_DOMAIN, std.bytes.of_str(checkout)).hex()}"
+}
+
+priv fn cone_history_files(root: str, parts: [str; 2]) -> Vec<str> needs { std.sys.Fs } {
+    let dir = cache_subdir(root, parts)
+    ["$dir/${e.name}" for e in std.sys.Fs.list(dir) ?? [] if k2_is_hex64(e.name)]
+}
+
+priv fn cone_history_open<T: bind.Pack>(path: str, domain: str) -> Option<T> needs { std.sys.Fs } {
+    k2_reach_open<T>(domain, (k2_reach_bytes_read(path, CONE_HISTORY_FILE_LIMIT) ?? return .None).view_of())
+}
+
+priv fn cone_history_write<T: bind.Pack>(root: str, parts: [str; 2], checkout: str, domain: str, value: T) needs { std.sys.Fs } {
+    let framed = k2_pack_enveloped(domain, value) ?? return
+    blood.host.make_cache_dir_all(cache_subdir(root, parts)) ?? return
+    let _ = CheckoutFile { path: cone_history_file(root, parts, checkout), limit: CONE_HISTORY_FILE_LIMIT }.save(framed)
+}
+
+priv fn cone_history_read(root: str, now: ConeSighting, passes: bool) -> ConeKnown needs { std.sys.Fs } {
+    let known = ConeKnown {}
+    let own = cone_history_file(root, CONE_FAILURES_SUBDIRS, now.checkout)
+    for path in cone_history_files(root, CONE_FAILURES_SUBDIRS) {
+        let rows = cone_history_open<Vec<ConeFailure>>(path, CONE_FAILURES_DOMAIN) ?? continue
+        if path == own { known.before = rows.len(); known.own = move rows; continue }
+        for f in rows { if f.run is .Some && f.latest + CONE_FAILURE_RECENT > (now.at ?? 0) { let _ = known.suspects.insert(f.name.clone()) } }
+        known.others.append_move(move rows)
+    }
+    let own_passes = cone_history_file(root, CONE_PASSES_SUBDIRS, now.checkout)
+    if cone_history_open<ConePasses>(own_passes, CONE_PASSES_DOMAIN) is .Some(held) { for p in held.rows { known.own_passes.insert(p.id, p.clone()) } }
+    if passes {
+        for path in cone_history_files(root, CONE_PASSES_SUBDIRS) {
+            if path != own_passes && cone_history_open<ConePasses>(path, CONE_PASSES_DOMAIN) is .Some(held) { known.other_passes.push(held) }
+        }
+    }
+    known
+}
+
+/// The shared key this checkout already worked out for the code `local`.
+priv fn ConeKnown.run_of(known: ConeKnown, id: blood_core.DefId, local: blood.Hash) -> Option<blood.Hash> {
+    if known.own_passes.lookup(id) is .Some(p) && p.local == local && p.run is .Some { return p.run }
+    for f in known.own { if f.local == local && f.run is .Some { break f.run } } else { .None }
+}
+
+/// `t` passed `now`. Remember that, and say so if the same code failed since it last passed here.
+priv fn cone_passed_now(mut known: ConeKnown, name: str, t: ConeRan, run: Option<blood.Hash>, now: ConeSighting) -> Option<ConeHistory> {
+    let id = blood.query.as_id(t.picked.cone.test_def)
+    known.own_passes.insert(id, ConePass { id, local: t.local, run, at: now.at ?? 0 })
+    let at = known.mine(t.local, run) ?? {
+        let f = cone_first_failure(known.others, run) ?? return .None
+        known.own.push(ConeFailure { id, name: name.clone(), local: t.local, run, failed: f.failed, latest: f.latest, unsettled: true })
+        known.own.len() - 1
+    }
+    known.own[at].passed = .Some(now.clone())
+    known.changed = true
+    if !std.mem.replace<bool>(mut known.own[at].unsettled, false) { return .None }
+    .Some(cone_history_of(t.picked, .Passed, .None, .Some(known.own[at].failed.clone()), now))
+}
+
+/// `t` failed `now`. Remember that, and say what the same code did before.
+priv fn cone_failed_now(mut known: ConeKnown, name: str, t: ConeRan, run: Option<blood.Hash>, team: Option<ConeSighting>, now: ConeSighting) -> Option<ConeHistory> {
+    let id = blood.query.as_id(t.picked.cone.test_def)
+    let passed = known.latest_pass(t.local, run, now.checkout)
+    if passed is .None { passed = team.clone() }
+    let failed: Option<ConeSighting> = match cone_first_failure(known.others, run) { .Some(f) => .Some(f.failed), .None => .None }
+    let row = ConeFailure { id, name: name.clone(), local: t.local, run, failed: now.clone(), latest: now.at ?? 0, passed: passed.clone(), unsettled: true }
+    known.changed = true
+    match known.mine(t.local, run) {
+        .Some(i) => {
+            if failed is .None && i < known.before { failed = .Some(known.own[i].failed.clone()) }
+            row.failed = known.own[i].failed.clone()
+            known.own[i] = row
+        }
+        .None => known.own.push(row)
+    }
+    if passed is .None && failed is .None { return .None }
+    .Some(cone_history_of(t.picked, .Failed, passed, failed, now))
+}
+
+/// Where in `own` this code is.
+priv fn ConeKnown.mine(known: ConeKnown, local: blood.Hash, run: Option<blood.Hash>) -> Option<u64> {
+    for i in 0..known.own.len() { if cone_same(local, run, known.own[i].local, known.own[i].run) { break .Some(i) } } else { .None }
+}
+
+/// The failure of the code `run` that was seen first. `rows` are other checkouts', where `local`
+/// means something else.
+priv fn cone_first_failure(rows: Vec<ConeFailure>, run: Option<blood.Hash>) -> Option<ConeFailure> {
+    let first: Option<ConeFailure> = .None
+    if run is .None { return first }
+    for f in rows { if f.run == run && !(first is .Some(held) && (held.failed.at ?? 0) <= (f.failed.at ?? 0)) { first = .Some(f.clone()) } }
+    first
+}
+
+priv fn ConeKnown.latest_pass(known: ConeKnown, local: blood.Hash, run: Option<blood.Hash>, here: str) -> Option<ConeSighting> {
+    let latest: Option<ConeSighting> = .None
+    for f in known.own { if cone_same(local, run, f.local, f.run) && f.passed is .Some(p) { cone_later(mut latest, p) } }
+    for p in known.own_passes.values_view() { if cone_same(local, run, p.local, p.run) { cone_later(mut latest, ConeSighting { checkout: here.clone(), at: .Some(p.at) }) } }
+    if run is .None { return latest }
+    for f in known.others { if f.run == run && f.passed is .Some(p) { cone_later(mut latest, p) } }
+    for held in known.other_passes { for p in held.rows { if p.run == run { cone_later(mut latest, ConeSighting { checkout: held.checkout.clone(), at: .Some(p.at) }) } } }
+    latest
+}
+
+/// Keep the later of two passes.
+priv fn cone_later(mut held: Option<ConeSighting>, other: ConeSighting) {
+    if !(held is .Some(h) && (h.at ?? 0) >= (other.at ?? 0)) { held = .Some(other.clone()) }
+}
+
+priv fn cone_passes_kept(rows: [ConePass]) -> Vec<ConePass> {
+    let kept: Vec<ConePass> = [p.clone() for p in rows]
+    if kept.len() > CONE_PASSES_KEPT {
+        kept.sort_by(|a: ConePass, b: ConePass| -> Ordering { b.at.cmp(a.at) })
+        kept.truncate(CONE_PASSES_KEPT)
+    }
+    kept
+}
+
+/// The newest of `rows`, and of each test no more than [[CONE_FAILURES_PER_TEST]].
+priv fn cone_failures_kept(rows: Vec<ConeFailure>) -> Vec<ConeFailure> {
+    let of_test: Map<blood_core.DefId, u64> = Map.new()
+    let kept: Vec<ConeFailure> = []
+    for i in 0..rows.len() {
+        let f = rows[rows.len() - 1 - i]
+        let held = of_test.lookup(f.id) ?? 0
+        if held == CONE_FAILURES_PER_TEST || kept.len() == CONE_FAILURES_KEPT { continue }
+        of_test.insert(f.id, held + 1)
+        kept.push(f.clone())
+    }
+    kept.reverse()
+    kept
+}
+
+/// How a test ended this time.
+@derive(Copy)
+priv enum ConeEnd { Passed, Failed }
+
+/// The facts, and what follows from them. The key holds the code, the compiler and the settings, so
+/// for a test Blood would remember nothing is left but the computer. For any other test only the
+/// code is known to be equal.
+priv fn cone_history_of(t: blood.runner.SelectedTest, end: ConeEnd, passed: Option<ConeSighting>, failed: Option<ConeSighting>, now: ConeSighting) -> ConeHistory {
+    let code_is_all = t.cone.tier.cacheable() && !t.process && !t.abi.uses_fibers
+    let here = failed is .Some(f) && f.checkout == now.checkout
+    let note = match (passed, failed) {
+        (.Some(p), .Some(f)) => "the same code passed ${p.words(now)}, and first failed ${f.words(now)}."
+        (.Some(p), .None) => "the same code passed ${p.words(now)}."
+        (.None, .Some(f)) => match end {
+            .Passed => "the same code failed ${f.words(now)}."
+            .Failed => "the same code ${if here { "already" } else { "also" }} failed ${f.words(now)}."
+        }
+        (.None, .None) => ""
+    }
+    if end is .Failed {
+        note.push(
+            if code_is_all {
+                if passed is .Some { " No edit is the cause. The computer can be: its speed, its memory or the version of its system." }
+                else if here { " Nothing edited since then is the cause." }
+                else { " Nothing that differs between the two checkouts is the cause." }
+            } else if t.cone.tier is .HostEffectful || t.process {
+                " But this test can also depend on files, the clock, the network or other programs, so an edit to a file it reads can still be the cause."
+            } else { " But this test can also depend on the run itself, such as its timing or its memory." }
+        )
+    }
+    ConeHistory { passed: passed.clone(), failed: failed.clone(), code_is_all, note: k2_sanitize_terminal_text(move note, false) }
+}
+
+/// `5 min ago in this checkout`.
+priv fn ConeSighting.words(s: ConeSighting, now: ConeSighting) -> str {
+    let .Some(at) = s.at else { return "before: its pass is in ${s.checkout}" }
+    let seconds = (now.at ?? at).saturating_sub(at)
+    let ago = cache_idle_words((seconds * 1_000_000_000).to_i64())
+    if s.checkout == now.checkout { "$ago in this checkout" } else { "$ago in ${s.checkout}" }
+}
+
+/// A line for each test of `r` that passed although its code has failed.
+fn cone_history_passes(r: K2Receipt) -> Vec<str> {
+    ["note: ${c.name} passed, but ${seen.note}" for c in r.choices if c.history is .Some(seen) && c.observation is .Some(o) && o.stop is .Complete]
+}

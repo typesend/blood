@@ -1,0 +1,265 @@
+/// What a run may say about the code of a failing test, and what it never may.
+namespace blood.drive;
+
+priv fn ch_ran(tier: blood.query.TestTier, local: str, run: str = "") -> ConeRan {
+    ConeRan { picked: kv_selected(blood_core.DefId { hi: 1, lo: 1 }, "t", "aarch64-apple-darwin", tier, .Native), local: kv_hash(local), run: ch_hash(run) }
+}
+
+priv fn ch_hash(run: str) -> Option<blood.Hash> { if run == "" { .None } else { .Some(kv_hash(run)) } }
+
+priv fn ch_at(checkout: str, at: u64) -> ConeSighting { ConeSighting { checkout: checkout.clone(), at: .Some(at) } }
+
+/// `t` fails in a run of its own.
+priv fn ch_fail(mut known: ConeKnown, t: ConeRan, now: ConeSighting) -> Option<ConeHistory> {
+    known.before = known.own.len()
+    cone_failed_now(mut known, "t", t, t.run, .None, now)
+}
+
+priv fn ch_pass(mut known: ConeKnown, t: ConeRan, now: ConeSighting) -> Option<ConeHistory> {
+    known.before = known.own.len()
+    cone_passed_now(mut known, "t", t, t.run, now)
+}
+
+/// What the checkout `known` belongs to looks like from another one.
+priv fn ch_seen_from_outside(known: ConeKnown, checkout: str) -> ConeKnown {
+    ConeKnown { others: known.own.clone(), other_passes: [ConePasses { checkout: checkout.clone(), rows: cone_passes_kept(known.own_passes.values_view()) }] }
+}
+
+test "a pass and a failure of the same code are told both ways round" {
+    let t = ch_ran(.HostEffectful, "code")
+    let known = ConeKnown {}
+    assert ch_pass(mut known, t, ch_at("/a", 100)) is .None
+    let first = ch_fail(mut known, t, ch_at("/a", 160))
+    assert first is .Some(h) && h.passed == .Some(ch_at("/a", 100)) && h.failed is .None && h.note.starts_with("the same code passed 1 min ago in this checkout.")
+    let back = ch_pass(mut known, t, ch_at("/a", 280))
+    assert back is .Some(h) && h.failed == .Some(ch_at("/a", 160)) && h.note == "the same code failed 2 min ago in this checkout."
+    // It is said once for each time it fails, not at every pass after that.
+    assert ch_pass(mut known, t, ch_at("/a", 290)) is .None
+    let again = ch_fail(mut known, t, ch_at("/a", 400))
+    assert again is .Some(h) && h.passed == .Some(ch_at("/a", 290)) && h.failed == .Some(ch_at("/a", 160))
+    assert ch_pass(mut known, t, ch_at("/a", 410)) is .Some
+}
+
+test "changed code has no history" {
+    let known = ConeKnown {}
+    let _ = ch_pass(mut known, ch_ran(.Pure, "before", "run before"), ch_at("/a", 100))
+    assert ch_fail(mut known, ch_ran(.Pure, "after", "run after"), ch_at("/a", 110)) is .None
+    let _ = ch_pass(mut known, ch_ran(.HostEffectful, "before"), ch_at("/a", 120))
+    assert ch_fail(mut known, ch_ran(.HostEffectful, "later"), ch_at("/a", 130)) is .None
+}
+
+test "two tests of the same code that fail in one run say nothing of each other" {
+    let known = ConeKnown {}
+    let (one, two) = (ch_ran(.HostEffectful, "one", "run"), ch_ran(.HostEffectful, "two", "run"))
+    assert cone_failed_now(mut known, "one", one, one.run, .None, ch_at("/a", 100)) is .None
+    assert cone_failed_now(mut known, "two", two, two.run, .None, ch_at("/a", 100)) is .None
+    assert ch_fail(mut known, two, ch_at("/a", 160)) is .Some(h) && h.failed == .Some(ch_at("/a", 100))
+}
+
+test "code is the same in another checkout only by its run hash" {
+    let there = ConeKnown {}
+    let _ = ch_pass(mut there, ch_ran(.HostEffectful, "code", "run"), ch_at("/a", 90))
+    let _ = ch_fail(mut there, ch_ran(.HostEffectful, "code", "run"), ch_at("/a", 100))
+    let known = ch_seen_from_outside(there, "/a")
+    assert ch_fail(mut known, ch_ran(.HostEffectful, "code"), ch_at("/b", 160)) is .None
+    assert ch_fail(mut known, ch_ran(.HostEffectful, "edited", "other"), ch_at("/b", 160)) is .None
+    let seen = ch_fail(mut known, ch_ran(.HostEffectful, "renamed", "run"), ch_at("/b", 160))
+    assert seen is .Some(h) && h.failed == .Some(ch_at("/a", 100)) && h.passed == .Some(ch_at("/a", 90))
+    assert ch_pass(mut known, ch_ran(.HostEffectful, "renamed", "run"), ch_at("/b", 220)) is .Some(h) && h.failed == .Some(ch_at("/b", 160))
+}
+
+test "a failure in another checkout is said rather than one here" {
+    let there = ConeKnown {}
+    let t = ch_ran(.Pure, "code", "run")
+    let _ = ch_fail(mut there, t, ch_at("/a", 100))
+    let known = ConeKnown { others: there.own.clone() }
+    let _ = ch_fail(mut known, t, ch_at("/b", 50))
+    assert ch_fail(mut known, t, ch_at("/b", 160)) is .Some(h) && h.failed == .Some(ch_at("/a", 100))
+}
+
+test "an edit is cleared only for a test that Blood would remember" {
+    let clears: Vec<str> = ["No edit is the cause", "Nothing edited since then is the cause", "Nothing that differs between the two checkouts is the cause"]
+    for tier in [blood.query.TestTier.Pure, .TargetPure, .Sandboxed, .HostEffectful, .RunDependent] {
+        let t = ch_ran(tier, "code", "run")
+        let there = ConeKnown {}
+        let _ = ch_fail(mut there, t, ch_at("/a", 100))
+        let passed = ConeKnown {}
+        let _ = ch_pass(mut passed, t, ch_at("/b", 100))
+        let failed = ConeKnown {}
+        let _ = ch_fail(mut failed, t, ch_at("/b", 100))
+        let elsewhere = ConeKnown { others: there.own.clone() }
+        let states: Vec<ConeKnown> = [move passed, move failed, move elsewhere]
+        for i in 0..3 {
+            let h = ch_fail(mut states[i], t, ch_at("/b", 160)) ?? ConeHistory { code_is_all: false }
+            assert h.code_is_all == tier.cacheable()
+            for j in 0..3 { assert h.note.contains(clears[j]) == (tier.cacheable() && i == j) }
+            assert h.note.contains("an edit to a file it reads can still be the cause") == (tier is .HostEffectful)
+        }
+    }
+    let process = ch_ran(.Pure, "code", "run")
+    process.picked.process = true
+    let fibers = ch_ran(.Pure, "code", "run")
+    fibers.picked.abi.uses_fibers = true
+    for t in [move process, move fibers] {
+        let known = ConeKnown {}
+        let _ = ch_pass(mut known, t, ch_at("/b", 100))
+        assert ch_fail(mut known, t, ch_at("/b", 160)) is .Some(h) && !h.code_is_all && !h.note.contains("No edit")
+    }
+}
+
+test "a pass in a team's folder is named without a time" {
+    let known = ConeKnown {}
+    let t = ch_ran(.Pure, "code", "run")
+    let h = cone_failed_now(mut known, "t", t, t.run, .Some(ConeSighting { checkout: "/team/passes" }), ch_at("/b", 160))
+    assert h is .Some(seen) && seen.note.starts_with("the same code passed before: its pass is in /team/passes.")
+}
+
+test "a checkout keeps its newest failures, and four of each test" {
+    let rows: Vec<ConeFailure> = []
+    for i in 0..(CONE_FAILURES_KEPT + 10) {
+        let id = if i < 6 { 0 } else { i }
+        rows.push(ConeFailure { id: blood_core.DefId { hi: 0, lo: id }, name: "t$i", local: kv_hash("$i"), run: .None, failed: ch_at("/a", i), latest: i, unsettled: true })
+    }
+    let kept = cone_failures_kept(rows)
+    assert kept.len() == CONE_FAILURES_KEPT && kept[kept.len() - 1].name == "t${CONE_FAILURES_KEPT + 9}"
+    let few = cone_failures_kept(rows.slice(0, 8))
+    assert few.len() == 6 && few[0].name == "t2" && few[5].name == "t7"
+}
+
+test "a damaged, partial or foreign file is only a gap in what is known" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let root = std.os.temp_dir(sse_tmp(), "cone-history-damage")?
+        defer { std.os.remove_all(root) ?? () }
+        let now = ch_at("/a", 100)
+        let known = ConeKnown {}
+        let _ = ch_fail(mut known, ch_ran(.Pure, "code", "run"), now)
+        let path = cone_history_file(root, CONE_FAILURES_SUBDIRS, "/a")
+        cone_history_write(root, CONE_FAILURES_SUBDIRS, "/a", CONE_FAILURES_DOMAIN, known.own)
+        assert cone_history_read(root, now, true).own.len() == 1
+        assert cone_history_read(root, ch_at("/b", 100), true).others.len() == 1
+        let good = std.sys.Fs.read(path)?
+        let torn = good.slice(0, good.len() / 2)
+        let zeroed: Vec<u8> = Vec.filled(good.len(), 0)
+        // Passes where failures belong, and a shared pass.
+        let passes = k2_pack_enveloped(CONE_PASSES_DOMAIN, ConePasses { checkout: "/a", rows: [] }) ?? []
+        let shared = k2_pack_enveloped(CONE_VERDICT_DOMAIN, ConeVerdictRow { key: kv_hash("run"), engine: 1, ran: 1 }) ?? []
+        for bad in [torn, zeroed, passes, shared, std.bytes.of_str("")] {
+            std.sys.Fs.write(path, bad)?
+            let read = cone_history_read(root, now, true)
+            assert read.own.len() == 0 && read.others.len() == 0
+        }
+        // The other way round: a failure is never read as a shared pass.
+        std.sys.Fs.write("$root/${kv_hash("run").hex()}", good)?
+        assert cone_verdict_read("$root/${kv_hash("run").hex()}", kv_hash("run")) is .None
+    }
+}
+
+/// `blood test` of the workspace at `root`, with a store in the user's cache at `cache`. `std` comes
+/// from `dir`, or from the workspace when it is empty.
+priv fn ch_run(cache: str, dir: str, root: str, frozen: bool = false) -> K2Receipt needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
+    blood.emit.EmitFault, NotFound, blood.drive_core.IoFailed, blood.drive_core.Corrupt, blood.drive_core.BackingRefused, HostRefusal, std.sys.IoError
+} {
+    let disk = blood.drive_core.system_disk()
+    let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(77), "")?
+    let lib = if dir == "" { QueryStd {} } else { kf_open_std(mut disk, dir, id)? }
+    let prof = blood.drive_core.RunProfile.off()
+    let store = "$cache/v1/ws/${blood.digest("test", std.bytes.of_str(root)).hex()[0..32]}/f1"
+    std.sys.Fs.make_dir_all(store)?
+    let req = TestRequest {}
+    let inv = CliInvocation { db: "$store/db", ..kv_inv(dir, req, frozen) }
+    k2_test_checkout(mut disk, inv, req, root, root, mut lib, id, mut prof)?
+}
+
+priv fn ch_history(r: K2Receipt, name: str) -> Option<ConeHistory> {
+    for c in r.choices { if c.name == name { break c.history.clone() } } else { .None }
+}
+
+test "two checkouts tell each other what the same code did, and a broken test has no history" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let made = std.os.temp_dir(sse_tmp(), "cone-history-two")?
+        defer { std.os.remove_all(made) ?? () }
+        let dir = std.os.physical_path(made)?
+        let (shared, cache) = (blood.drive_core.env_text(SHARED_VERDICTS_ENV), blood.drive_core.env_text("BLOOD_CACHE_DIR"))
+        defer { blood.drive_core.host_set_knob("SHARED_VERDICTS", shared); blood.drive_core.host_set_knob("CACHE_DIR", cache) }
+        blood.drive_core.host_set_knob("SHARED_VERDICTS", "")
+        blood.drive_core.host_set_knob("CACHE_DIR", "$dir/cache")
+        for side in ["one", "two"] { std.sys.Fs.make_dir_all("$dir/$side")?; kf_seed_std("$dir/$side")?; let _ = kv_app("$dir/$side")? }
+        let good = ch_run("$dir/cache", "$dir/one", "$dir/one/app")?
+        assert good.ok
+        for c in good.choices { assert c.history is .None }
+        // The edit is the cause, and nothing says otherwise.
+        kv_helpers("$dir/one/app", "x + 41u64", "x * 2u64")?
+        let broken = ch_run("$dir/cache", "$dir/one", "$dir/one/app")?
+        assert broken.failed == 2 && broken.exit_code == 1
+        for c in broken.choices { assert c.history is .None }
+        // Again, after an edit that `a1` and `a2` don't reach.
+        kv_helpers("$dir/one/app", "x + 41u64", "x * 3u64")?
+        let again = ch_run("$dir/cache", "$dir/one", "$dir/one/app")?
+        assert again.failed == 3 && again.exit_code == 1
+        assert ch_history(again, "app.a1") is .Some(h) && h.failed is .Some(f) && f.checkout == "$dir/one/app" && h.passed is .None && h.code_is_all
+        assert ch_history(again, "app.b1") is .None
+        // The same break in the other checkout, read without leave to write anything.
+        kv_helpers("$dir/two/app", "x + 41u64", "x * 2u64")?
+        let there = ch_run("$dir/cache", "$dir/two", "$dir/two/app")?
+        assert there.failed == 2 && there.exit_code == 1
+        assert ch_history(there, "app.a2") is .Some(h) && h.failed is .Some(f) && f.checkout == "$dir/one/app" && h.note.contains("Nothing that differs between the two checkouts is the cause.")
+        assert ch_history(there, "app.b1") is .None
+        // What is shared holds passes alone: no failure, and no checkout's path.
+        for e in std.sys.Fs.list("$dir/cache/v1/cones")? { assert cone_verdict_read("$dir/cache/v1/cones/${e.name}", kv_hash("")) is .None && std.sys.Fs.lstat("$dir/cache/v1/cones/${e.name}")?.len < 100 }
+    }
+}
+
+test "a test that reads a file is known elsewhere once it failed, and a read-only run adds nothing" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let made = std.os.temp_dir(sse_tmp(), "cone-history-file")?
+        defer { std.os.remove_all(made) ?? () }
+        let dir = std.os.physical_path(made)?
+        let (shared, cache) = (blood.drive_core.env_text(SHARED_VERDICTS_ENV), blood.drive_core.env_text("BLOOD_CACHE_DIR"))
+        defer { blood.drive_core.host_set_knob("SHARED_VERDICTS", shared); blood.drive_core.host_set_knob("CACHE_DIR", cache) }
+        blood.drive_core.host_set_knob("SHARED_VERDICTS", "")
+        blood.drive_core.host_set_knob("CACHE_DIR", "$dir/cache")
+        let turn = "$dir/turn"
+        for side in ["one", "two"] { cv_workspace("$dir/$side", "namespace app;\ntest \"turn\" { provide { std.sys.SystemFs } { assert (std.sys.Fs.read_text(\"$turn\") ?? \"\") == \"yes\" } }\n")? }
+        std.sys.Fs.write(turn, std.bytes.of_str("yes"))?
+        assert ch_run("$dir/cache", "", "$dir/two")?.ok
+        std.sys.Fs.write(turn, std.bytes.of_str("no"))?
+        let first = ch_run("$dir/cache", "", "$dir/one")?
+        // What passed in `two` has no run hash, so it can't be recognised here yet.
+        assert first.failed == 1 && ch_history(first, "app.turn") is .None
+        let failures = cv_listing("$dir/cache/v1/test-failures")?
+        let frozen = ch_run("$dir/cache", "", "$dir/one", true)?
+        assert frozen.failed == 1 && ch_history(frozen, "app.turn") is .Some
+        assert cv_listing("$dir/cache/v1/test-failures")? == failures
+        std.sys.Fs.write(turn, std.bytes.of_str("yes"))?
+        let there = ch_run("$dir/cache", "", "$dir/two")?
+        assert there.ok && ch_history(there, "app.turn") is .Some(h) && h.failed is .Some(f) && f.checkout == "$dir/one"
+        std.sys.Fs.write(turn, std.bytes.of_str("no"))?
+        let back = ch_run("$dir/cache", "", "$dir/one")?
+        assert ch_history(back, "app.turn") is .Some(h) && h.passed is .Some(p) && p.checkout == "$dir/two" && !h.code_is_all
+        // A store outside the user's cache keeps no history, and neither does a run that shares nothing.
+        assert cone_cache_root("$dir/one/db") is .None
+        blood.drive_core.host_set_knob("SHARED_VERDICTS", "0")
+        assert ch_history(ch_run("$dir/cache", "", "$dir/one")?, "app.turn") is .None
+    }
+}
+
+test "a run says the same in text, on a terminal and in JSON, and still fails" {
+    let known = ConeKnown {}
+    let t = ch_ran(.HostEffectful, "code")
+    let _ = ch_pass(mut known, t, ch_at("/a", 100))
+    let failed = K2Choice { history: ch_fail(mut known, t, ch_at("/a", 160)), ..cv_choice("t", .Failed) }
+    let passed = K2Choice { history: ch_pass(mut known, t, ch_at("/a", 220)), ..cv_choice("t", .Complete) }
+    let bad = k2_reduce(K2Receipt { choices: [move failed] })
+    assert bad.exit_code == 1 && bad.failed == 1
+    let note = "the same code passed 1 min ago in this checkout. But this test can also depend on files"
+    for fmt in [blood.diag.RenderFormat.Compact, .Json] { let out = k2_render(bad, fmt); assert out.code == 1 && out.text.contains(note) }
+    let doc = k2_build_test_doc(bad, false)
+    assert doc is .Some
+    assert k2_render(bad, .Json).text.contains("\"same_code\":{\"passed\":{\"checkout\":\"/a\",\"at\":100},\"failed\":null,\"code_is_all\":false,")
+    let fine = k2_reduce(K2Receipt { choices: [move passed] })
+    let out = k2_render(fine, .Compact)
+    assert out.code == 0 && out.text.contains("note: t passed, but the same code failed 1 min ago in this checkout.\n")
+    // A run with nothing to say prints what it always did.
+    let plain = k2_render(k2_reduce(K2Receipt { choices: [cv_choice("t", .Complete)] }), .Json)
+    assert !plain.text.contains("same_code")
+}
