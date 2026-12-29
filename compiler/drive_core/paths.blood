@@ -1198,6 +1198,17 @@ pub fn WorkspaceStore.probe_origin_at(
     }
 }
 
+/// The checkout root recorded in an already-open `v1/ws/<key>` directory, whether or not it still
+/// exists. `None` when the record is missing or unreadable.
+pub fn WorkspaceStore.origin_path_at(slot_dir: std.os.DirFd) -> Option<str> needs { std.os.Libc } {
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let leaf = std.bytes.of_str(WORKSPACE_ORIGIN_LEAF)
+    let .Ok(fd) = (try slot_dir.open_at_bytes(leaf.view_of(), flags, 0)) else { return .None }
+    defer std.os.close_quiet(move fd)
+    let .Ok(.Some(stored)) = (try read_workspace_origin_fd(fd, WORKSPACE_ORIGIN_LEAF)) else { return .None }
+    .Some(stored.physical_path)
+}
+
 priv fn write_workspace_origin(
     origin_path: str,
     origin: WorkspaceOrigin,

@@ -116,11 +116,17 @@ Windows `%LOCALAPPDATA%\blood\cache`). `BLOOD_CACHE_DIR` overrides it (absolute,
 the checkout).
 
 - `v1/ws/<key>/f<format>/` holds one checkout's store (results and compiled code).
-- Auto-pruning trims to 85% once over 10 GiB (`BLOOD_CACHE_MAX_GB`, whole number; `0`, `off` or
-  `none` disables), oldest first. It covers default `objs/` (with `object_receipt`, `thinlto`),
-  `k2-std/`, `v1/{bin-id,tmp}`, `toolchain/{k2-cc,derived}`, and unlocked `v1/ws/` stores (deleted
-  worktrees, superseded `f<N>`, disposable caches, and whole stores when still over 85%). It skips
-  `v1/pkgs/`, `v1/run/`, `toolchain/pgo/`, `objs/dev-*`, external overrides, and `--db` stores.
+- `blood cache limit 20GB` saves how big the cache may get, in the cache's own folder (`off`: no limit,
+  `default`: back to 10 GiB). `BLOOD_CACHE_MAX_GB` wins over it (whole number; `0`, `off` or `none`
+  disables). A saved limit Blood can't read is reported, and nothing is trimmed until it is fixed.
+- `blood cache info` shows the size, the limit, and what each checkout and shared part takes.
+- Auto-pruning trims to 85% once over the limit, oldest first. It looks after every `check`, `test`,
+  `build` or other command that opens a store, at most once in 10 minutes, and never with `--frozen`
+  or `--read-only-store`. The checkout just used and any in use stay. It covers default `objs/` (with
+  `object_receipt`, `thinlto`), `k2-std/`, `v1/{bin-id,tmp}`, `toolchain/{k2-cc,derived}`, and
+  unlocked `v1/ws/` stores (deleted worktrees, superseded `f<N>`, disposable caches, and whole stores
+  when still over 85%). It skips `v1/pkgs/`, `v1/run/`, `toolchain/pgo/`, `objs/dev-*`, external
+  overrides, and `--db` stores.
 
 `blood cache prune [--max-gb N] [--dry-run]` also prunes `objs/dev-*` providers, `v1/run/`,
 `toolchain/pgo/`, `v1/pkgs/` and `v1/pkgs/git/` (keeping `.git-*` receipts), `BLOOD_OBJ_CACHE` and

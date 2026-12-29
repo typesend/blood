@@ -129,6 +129,8 @@ priv struct DriveOutput {
     format: blood.diag.RenderFormat
     profile: ProfileOutput
     style_eligible: bool
+    /// The command could have grown the cache, so trim it once this is printed.
+    trim_cache: bool = false
 }
 
 /// Format `out` for terminal emission using the per-FD `streams` resolved at the CLI boundary.

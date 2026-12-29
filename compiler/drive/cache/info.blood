@@ -1,0 +1,206 @@
+/// `blood cache info`: where the user's Blood cache is, how big it may get, and what fills it.
+namespace blood.drive;
+
+/// How many checkouts are listed one by one. The rest are added up.
+priv const CACHE_INFO_STORES: u64 = 10
+
+/// One checkout's store under `v1/ws`.
+priv struct CacheStoreInfo {
+    /// The checkout's folder, or the store's key when its record can't be read.
+    priv checkout: str
+    priv bytes: u64
+    /// Nanoseconds since the store was last read or written.
+    priv idle_ns: i64
+    priv deleted: bool
+}
+
+/// A part of the cache that all checkouts share.
+priv struct CachePartInfo { priv name: str, priv bytes: u64 }
+
+priv struct CacheInfo {
+    priv root: str
+    priv total_bytes: u64 = 0
+    /// Largest first.
+    priv stores: Vec<CacheStoreInfo> = []
+    /// Largest first.
+    priv parts: Vec<CachePartInfo> = []
+}
+
+@derive(std.Json)
+priv struct CacheStoreJson {
+    priv checkout: str
+    priv bytes: u64
+    priv idle_seconds: i64
+    priv deleted: bool
+}
+
+@derive(std.Json)
+priv struct CachePartJson { priv name: str, priv bytes: u64 }
+
+@derive(std.Json)
+priv struct CacheInfoJson {
+    priv ok: bool
+    priv path: str
+    priv total_bytes: u64
+    priv limit_bytes: Option<u64>
+    priv limit_source: str
+    priv checkouts: Vec<CacheStoreJson>
+    priv shared: Vec<CachePartJson>
+}
+
+/// What the folder `rel` under the cache root holds, in plain words.
+priv fn cache_part_name(rel: str) -> str {
+    match rel {
+        "objs" => "compiled code"
+        "k2-std" => "standard library"
+        "v1/pkgs" => "packages"
+        "v1/cones" => "shared test passes"
+        "v1/run" => "scripts run with `blood run`"
+        "toolchain" => "C toolchain"
+        _ => "other"
+    }
+}
+
+/// Largest first, then by name.
+priv fn cache_info_order(a_bytes: u64, a_name: str, b_bytes: u64, b_name: str) -> Ordering {
+    if a_bytes != b_bytes { return if a_bytes > b_bytes { .Less } else { .Greater } }
+    std.text.cmp(a_name, b_name)
+}
+
+/// Measures the cache under `root`. Changes nothing and takes no lock, so a store in use counts as
+/// it is now.
+priv fn cache_info_read(root: str, now_ns: i64, mut ctx: HcSafeRootCtx) -> CacheInfo needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
+    let info = CacheInfo { root: root.clone() }
+    let raw = hc_open_safe_root_raw(root, mut ctx)?
+    if raw < 0 { return info }
+    let base = std.os.DirFd.from_raw(raw)
+    defer std.os.DirFd.close_quiet(move base)
+    let sizes: Map<str, u64> = Map.new()
+    cache_info_folder(base, "", now_ns, mut info, mut sizes)
+    for (name, bytes) in sizes.entries() {
+        info.total_bytes = hc_sat_add_u64(info.total_bytes, bytes)
+        if bytes > 0 { info.parts.push(CachePartInfo { name: name.clone(), bytes }) }
+    }
+    info.stores.sort_by(|a: CacheStoreInfo, b: CacheStoreInfo| -> Ordering { cache_info_order(a.bytes, a.checkout, b.bytes, b.checkout) })
+    info.parts.sort_by(|a: CachePartInfo, b: CachePartInfo| -> Ordering { cache_info_order(a.bytes, a.name, b.bytes, b.name) })
+    info
+}
+
+/// Adds what `dir` holds to `sizes`, by part. `v1` is opened up: it holds the checkouts' stores and
+/// several shared parts.
+priv fn cache_info_folder(dir: std.os.DirFd, prefix: str, now_ns: i64, mut info: CacheInfo, mut sizes: Map<str, u64>) needs { std.os.Libc } {
+    let .Ok(entries) = (try dir.list_dir()) else { return }
+    for e in entries {
+        if e.name == "." || e.name == ".." { continue }
+        let .Ok(st) = (try dir.fstatat(e.name, std.os.AT_SYMLINK_NOFOLLOW)) else { continue }
+        let meta = std.sys.stat_meta(st)
+        let rel = "$prefix${e.name}"
+        if meta.kind is .Dir && (rel == "v1" || rel == "v1/ws") {
+            let .Ok(sub) = (try dir.open_dir_at_nofollow(e.name)) else { continue }
+            defer std.os.DirFd.close_quiet(move sub)
+            if rel == "v1" { cache_info_folder(sub, "v1/", now_ns, mut info, mut sizes) } else { cache_info_stores(sub, now_ns, mut info) }
+            continue
+        }
+        let bytes = if meta.kind is .Dir { hc_measure_dir(dir, e.name, 0, 0).0 } else if meta.kind is .File { meta.len } else { 0 }
+        let name = cache_part_name(rel)
+        let so_far = sizes.lookup(name) ?? 0
+        sizes.insert(name, hc_sat_add_u64(so_far, bytes))
+    }
+}
+
+priv fn cache_info_stores(ws: std.os.DirFd, now_ns: i64, mut info: CacheInfo) needs { std.os.Libc } {
+    let .Ok(slots) = (try ws.list_dir()) else { return }
+    for slot in slots {
+        if !is_ws_slot_key(slot.name) { continue }
+        let .Ok(dir) = (try ws.open_dir_at_nofollow(slot.name)) else { continue }
+        defer std.os.DirFd.close_quiet(move dir)
+        // First, so that reading the record doesn't count as using the store.
+        let (bytes, last_ns) = hc_measure_dir(ws, slot.name, 0, 0)
+        info.total_bytes = hc_sat_add_u64(info.total_bytes, bytes)
+        info.stores.push(CacheStoreInfo {
+            checkout: blood.drive_core.WorkspaceStore.origin_path_at(dir) ?? slot.name.clone()
+            bytes
+            idle_ns: if last_ns < now_ns { now_ns - last_ns } else { 0 }
+            deleted: blood.drive_core.WorkspaceStore.probe_origin_at(dir) is .Deleted
+        })
+    }
+}
+
+/// `just now`, `5 min ago`, `3 h ago` or `12 days ago`.
+priv fn cache_idle_words(idle_ns: i64) -> str {
+    let minutes = idle_ns / 60_000_000_000
+    if minutes < 1 { return "just now" }
+    if minutes < 60 { return "$minutes min ago" }
+    let hours = minutes / 60
+    if hours < 48 { return "$hours h ago" }
+    "${hours / 24} days ago"
+}
+
+priv fn CacheStoreInfo.state(store: CacheStoreInfo) -> str {
+    if store.deleted { "checkout deleted" } else { "used ${cache_idle_words(store.idle_ns)}" }
+}
+
+/// The checkouts past [[CACHE_INFO_STORES]], added up: `and 3 more, 1.2 MiB`.
+priv fn cache_info_rest(info: CacheInfo) -> Option<str> {
+    if info.stores.len() <= CACHE_INFO_STORES { return .None }
+    let bytes: u64 = 0
+    for i in CACHE_INFO_STORES..info.stores.len() { bytes = hc_sat_add_u64(bytes, info.stores[i].bytes) }
+    .Some("and ${info.stores.len() - CACHE_INFO_STORES} more, ${hc_format_bytes(bytes)}")
+}
+
+priv fn cache_info_text(info: CacheInfo, limit: CacheLimit) -> str {
+    let out = "cache: ${info.root}\nsize: ${hc_format_bytes(info.total_bytes)}, limit ${limit.describe()}\n"
+    if info.stores.len() > 0 { out.push("checkouts:\n") }
+    for i in 0..info.stores.len() {
+        if i == CACHE_INFO_STORES { break }
+        let s = info.stores[i]
+        out.push("  ${hc_format_bytes(s.bytes)}  ${s.checkout} (${s.state()})\n")
+    }
+    if cache_info_rest(info) is .Some(rest) { out.push("  $rest\n") }
+    if info.parts.len() > 0 { out.push("shared:\n") }
+    for p in info.parts.view_of() { out.push("  ${hc_format_bytes(p.bytes)}  ${p.name}\n") }
+    k2_sanitize_terminal_text(move out, true)
+}
+
+priv fn cache_info_doc(info: CacheInfo, limit: CacheLimit) -> blood.diag.HumanDoc {
+    let stores: Vec<blood.diag.ReportRow> = []
+    for i in 0..info.stores.len() {
+        if i == CACHE_INFO_STORES { break }
+        let s = info.stores[i]
+        stores.push(blood.diag.ReportRow { label: s.checkout.clone(), detail: s.state(), right: hc_format_bytes(s.bytes) })
+    }
+    if cache_info_rest(info) is .Some(rest) { stores.push(blood.diag.ReportRow { label: rest }) }
+    let parts: Vec<blood.diag.ReportRow> = [blood.diag.ReportRow { label: p.name.clone(), right: hc_format_bytes(p.bytes) } for p in info.parts.view_of()]
+    let facts: Vec<blood.diag.ReportFact> = [
+        blood.diag.ReportFact { key: "folder", value: info.root.clone() },
+        blood.diag.ReportFact { key: "size", value: hc_format_bytes(info.total_bytes) },
+        blood.diag.ReportFact { key: "limit", value: limit.describe() },
+    ]
+    let sections: Vec<blood.diag.ReportSection> = [.Facts(facts)]
+    if stores.len() > 0 { sections.push(.Rows { heading: "checkouts", rows: stores }) }
+    if parts.len() > 0 { sections.push(.Rows { heading: "shared", rows: parts }) }
+    .Report { title: "cache info", tone: .Neutral, rule: .Some(.Thin), sections }
+}
+
+priv fn exec_cache_info(fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs } {
+    let env = hc_current_env()
+    let limit = cache_limit_in(env)
+    let .Some(root) = validated_cache_base(env) else { return hc_render_err("no usable cache folder", fmt) }
+    let ctx = hc_ctx_new(move env)
+    let info = try { cache_info_read(root, std.rt.wall_ns(), mut ctx)? } catch {
+        HostCacheError { path, why, .. } => return hc_render_err("cache info: $why: $path", fmt)
+    }
+    if fmt is .Json {
+        return blood.diag.Rendered.json(CacheInfoJson {
+            ok: true
+            path: info.root.clone()
+            total_bytes: info.total_bytes
+            limit_bytes: if limit.cap is .Bytes { limit: bytes } { .Some(bytes) } else { .None }
+            limit_source: limit.source_name()
+            checkouts: [CacheStoreJson { checkout: s.checkout.clone(), bytes: s.bytes, idle_seconds: s.idle_ns / 1_000_000_000, deleted: s.deleted } for s in info.stores.view_of()]
+            shared: [CachePartJson { name: p.name.clone(), bytes: p.bytes } for p in info.parts.view_of()]
+        }, 0)
+    }
+    let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty { .Some(cache_info_doc(info, limit)) } else { .None }
+    blood.diag.Rendered { text: cache_info_text(info, limit), code: 0, doc }
+}
