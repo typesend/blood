@@ -1,0 +1,206 @@
+/// Tests for `blood cache limit`, `blood cache info` and the trim after a command.
+namespace blood.drive;
+
+priv const CL_GIB: u64 = 1_073_741_824
+
+/// An empty cache folder of a test's own that no variable limits, and what to put back.
+priv struct ClCache { priv root: str, priv saved: Vec<(str, Option<str>)> }
+
+priv fn cl_open() -> ClCache needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let root = std.sys.Fs.resolve(std.os.temp_dir("/tmp", "cache-limit")?)?
+    let saved = bp_save_env(["BLOOD_CACHE_DIR", "BLOOD_CACHE_MAX_GB", "BLOOD_OBJ_CACHE", "BLOOD_PKG_CACHE", "BLOOD_RT_NOCACHE"])
+    for name in ["BLOOD_CACHE_MAX_GB", "BLOOD_OBJ_CACHE", "BLOOD_PKG_CACHE", "BLOOD_RT_NOCACHE"] { bp_unsetenv(name) }
+    blood.drive_core.host_setenv("BLOOD_CACHE_DIR", "$root/cache")
+    ClCache { root, saved }
+}
+
+priv fn cl_close(c: ClCache) needs { std.os.Libc } {
+    bp_restore_env(c.saved)
+    std.os.remove_all(c.root) ?? ()
+}
+
+priv fn cl_limit(change: CacheLimitChange) -> str needs { std.os.Libc } {
+    exec_cache(.Limit { change }, false, .Compact).text
+}
+
+/// Where `part` starts in `text`, or past any text.
+priv fn cl_at(text: str, part: str) -> u64 { text.find(part) ?? 99_999 }
+
+/// A checkout's store of `bytes`, none of them on disk, last used at `used_ns`.
+priv fn cl_store(cache: str, checkout: str, bytes: u64, used_ns: i64) -> str needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(checkout)?
+    let store = match (try blood.drive_core.WorkspaceStore.resolve(checkout, .None, .ReadWrite, .Some(cache.clone()))) {
+        .Ok(ws) => ws.store_dir.clone()
+        .Err(_) => fail std.sys.io(.Invalid, checkout)
+    }
+    std.sys.Fs.make_dir_all("$store/k2")?
+    let pack = "$store/k2/memo.pack"
+    let fd = std.sys.Fs.open(pack, .ReadWriteCreateNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, bytes)?
+    let at: std.sys.FileTime = .At { value: std.time.Timestamp { ns: used_ns } }
+    std.sys.Fs.set_times(pack, at, at)?
+    for dir in ["$store/k2", "$store/.prune.lock", store.clone()] { std.sys.Fs.set_times(dir, at, at)? }
+    store
+}
+
+test "a size is a whole number of GB, and 0 is refused because it means two things" {
+    for word in ["20", "20GB", "20gb", "20GiB", "20 GB", " 20GB "] { assert cache_limit_parse(word) == .Some(.Set { gb: 20 }) }
+    assert cache_limit_parse("off") == .Some(.Off) && cache_limit_parse("OFF") == .Some(.Off)
+    assert cache_limit_parse("default") == .Some(.Default)
+    for word in ["0", "0GB", "", "GB", "-1", "1.5GB", "20MB", "20GBGB", "none", "99999999999999999999"] {
+        assert cache_limit_parse(word) is .None
+    }
+}
+
+test "cache limit and cache info parse, and take none of prune's flags" {
+    assert pa(["cache", "limit"])?.cmd is .Cache { req: .Limit { change: .Show } }
+    assert pa(["cache", "limit", "20GB"])?.cmd is .Cache { req: .Limit { change: .Set { gb: 20 } } }
+    assert pa(["cache", "info"])?.cmd is .Cache { req: .Info }
+    assert pa(["cache", "info", "--frozen"])?.frozen && pa(["cache", "limit", "--frozen"])?.frozen
+    let refused: Vec<Vec<str>> = [
+        ["cache", "limit", "--max-gb", "2"], ["cache", "limit", "2", "--dry-run"], ["cache", "info", "--dry-run"],
+        ["cache", "limit", "0"], ["cache", "limit", "big"], ["cache", "size"], ["cache", "limit", "2", "3"], ["cache", "info", "x"],
+        ["cache", "limit", "2", "--frozen"], ["cache", "limit", "default", "--frozen"],
+    ]
+    for argv in refused { assert (try pa(argv)) is .Err(_) }
+}
+
+test "BLOOD_CACHE_MAX_GB wins over the saved limit, which wins over the default" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let own = cl_open()?
+        defer { cl_close(own) }
+        let cache = "${own.root}/cache"
+        assert cl_limit(.Show) == "ok: cache limit: 10.0 GiB (default)\n"
+        assert !(std.sys.Fs.exists(cache) ?? true)
+        assert cl_limit(.Set { gb: 20 }) == "ok: cache limit: 20.0 GiB (saved)\n"
+        assert std.sys.Fs.read_text("$cache/limit")? == "20GB\n"
+        std.sys.Fs.write("$cache/limit", std.bytes.of_str("30"))?
+        assert cl_limit(.Show) == "ok: cache limit: 30.0 GiB (saved)\n"
+        assert cl_limit(.Set { gb: 20 }) == "ok: cache limit: 20.0 GiB (saved)\n"
+        blood.drive_core.host_setenv("BLOOD_CACHE_MAX_GB", "5")
+        assert cl_limit(.Show) == "ok: cache limit: 5.0 GiB (BLOOD_CACHE_MAX_GB)\nnote: BLOOD_CACHE_MAX_GB wins over the saved limit, 20.0 GiB (saved)\n"
+        blood.drive_core.host_setenv("BLOOD_CACHE_MAX_GB", "")
+        assert cl_limit(.Off) == "ok: cache limit: none (saved)\n"
+        assert exec_cache(.Prune {}, false, .Compact).text == "ok: cache prune: skipped (cache limit disabled)\n"
+        let json = exec_cache(.Limit { change: .Show }, false, .Json).text
+        assert json.contains("\"ok\":true") && json.contains("\"limit_bytes\":null") && json.contains("\"source\":\"saved\"")
+        assert cl_limit(.Default) == "ok: cache limit: 10.0 GiB (default)\n"
+        assert cl_limit(.Default) == "ok: cache limit: 10.0 GiB (default)\n"
+    }
+}
+
+test "--read-only-store shows the limit but saves none" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let own = cl_open()?
+        defer { cl_close(own) }
+        let cache = "${own.root}/cache"
+        assert exec_cache(.Limit { change: .Set { gb: 3 } }, true, .Compact).code == 2
+        assert exec_cache(.Limit { change: .Show }, true, .Compact).code == 0
+        assert !(std.sys.Fs.exists(cache) ?? true)
+    }
+}
+
+test "a damaged saved limit is reported and nothing is trimmed by it" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let own = cl_open()?
+        defer { cl_close(own) }
+        let cache = "${own.root}/cache"
+        let store = cl_store(cache, "$cache-old", 12 * CL_GIB, 0)?
+        for text in ["", "\n", "lots", "0", "-4", "1.5"] {
+            std.sys.Fs.write("$cache/limit", std.bytes.of_str(text))?
+            let shown = exec_cache(.Limit { change: .Show }, false, .Compact)
+            assert shown.code == 2 && shown.text.contains("invalid cache limit") && shown.text.contains("$cache/limit")
+            assert exec_cache(.Prune {}, false, .Compact).code == 2
+            cache_trim_after_command()
+            assert std.sys.Fs.exists("$store/k2/memo.pack")?
+        }
+        std.sys.Fs.write("$cache/limit", std.bytes.of_str("a\x1b[31mb"))?
+        assert !exec_cache(.Limit { change: .Show }, false, .Compact).text.contains("\x1b")
+        std.sys.Fs.write("$cache/limit", Vec.filled<u8>(100_000, 'x'))?
+        assert exec_cache(.Limit { change: .Show }, false, .Compact).text.contains("'(too long)'")
+        std.sys.Fs.remove("$cache/limit")?
+        std.sys.Fs.make_dir_all("$cache/limit")?
+        assert exec_cache(.Limit { change: .Show }, false, .Compact).text.contains("(unreadable)")
+        cache_trim_after_command()
+        assert std.sys.Fs.exists("$store/k2/memo.pack")?
+        std.sys.Fs.remove_tree("$cache/limit")?
+        // The same store goes once the default limit applies.
+        cache_trim_after_command()
+        assert !(std.sys.Fs.exists("$store/k2/memo.pack") ?? true)
+    }
+}
+
+test "a trim after a command keeps the checkout just used, even when it only read" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let own = cl_open()?
+        defer { cl_close(own) }
+        let cache = "${own.root}/cache"
+        let _ = cl_limit(.Set { gb: 4 })
+        // By its files the first is the longest unused, as on a file system that records no reads.
+        let mine = cl_store(cache, "$cache-mine", 3 * CL_GIB, 1_000)?
+        let other = cl_store(cache, "$cache-other", 3 * CL_GIB, 2_000)?
+        cache_mark_used(mine)
+        cache_trim_after_command()
+        assert std.sys.Fs.exists("$mine/k2/memo.pack")? && !(std.sys.Fs.exists("$other/k2/memo.pack") ?? true)
+        // It looks once in ten minutes, so a command right after costs nothing.
+        let third = cl_store(cache, "$cache-third", 9 * CL_GIB, 3_000)?
+        cache_trim_after_command()
+        assert std.sys.Fs.exists("$third/k2/memo.pack")?
+    }
+}
+
+test "only a command that may write the cache may trim it" {
+    assert cache_may_trim(pa(["check"])?)
+    assert !cache_may_trim(pa(["check", "--frozen"])?) && !cache_may_trim(pa(["check", "--read-only-store"])?)
+}
+
+test "cache info lists checkouts by size, says which are gone, and adds up the shared parts" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let own = cl_open()?
+        defer { cl_close(own) }
+        let cache = "${own.root}/cache"
+        let empty = exec_cache(.Info, false, .Compact)
+        assert empty.code == 0 && empty.text == "cache: $cache\nsize: 0 B, limit 10.0 GiB (default)\n"
+        assert !(std.sys.Fs.exists(cache) ?? true)
+        let now = std.rt.wall_ns()
+        let _ = cl_store(cache, "$cache-small", 1024, now - 3 * 3_600_000_000_000)?
+        let _ = cl_store(cache, "$cache-gone", 4096, now)?
+        std.sys.Fs.remove_tree("$cache-gone")?
+        for (rel, size) in [("objs", 2048u64), ("v1/pkgs", 512u64), ("odd", 256u64)] {
+            std.sys.Fs.make_dir_all("$cache/$rel")?
+            hc_test_write_sized("$cache/$rel/x", size, 1)?
+        }
+        let shown = exec_cache(.Info, false, .Compact)
+        assert shown.code == 0
+        assert cl_at(shown.text, "KiB  $cache-gone (checkout deleted)") < cl_at(shown.text, "KiB  $cache-small (used 3 h ago)")
+        assert cl_at(shown.text, "2.0 KiB  compiled code") < cl_at(shown.text, "512 B  packages") && cl_at(shown.text, "512 B  packages") < 99_999
+        assert cl_at(shown.text, "256 B  other") < 99_999
+        let json = exec_cache(.Info, false, .Json).text
+        assert json.contains("\"path\":\"$cache\"") && json.contains("\"limit_source\":\"default\"")
+        assert json.contains("\"checkout\":\"$cache-gone\"") && json.contains("\"deleted\":true") && json.contains("\"deleted\":false")
+        assert exec_cache(.Info, false, .Tty).doc is .Some(.Report { title: "cache info", .. })
+        // It changed nothing, so the store of the deleted checkout is still there.
+        assert exec_cache(.Info, false, .Json).text.contains("\"deleted\":true")
+    }
+}
+
+test "cache info adds up the checkouts past the tenth" {
+    let info = CacheInfo { root: "/c", total_bytes: 78 }
+    for i in 0u64..12 { info.stores.push(CacheStoreInfo { checkout: "/w$i", bytes: 12 - i, idle_ns: 0, deleted: false }) }
+    let text = cache_info_text(info, CacheLimit { cap: .Disabled, source: .Saved })
+    assert text.contains("limit none (saved)") && text.contains("/w9 (used just now)") && !text.contains("/w10")
+    assert text.contains("  and 2 more, 3 B\n")
+}
+
+test "cache info says how long ago in one unit" {
+    let minute: i64 = 60_000_000_000
+    assert cache_idle_words(0) == "just now" && cache_idle_words(59 * minute) == "59 min ago"
+    assert cache_idle_words(60 * minute) == "1 h ago" && cache_idle_words(47 * 60 * minute) == "47 h ago"
+    assert cache_idle_words(48 * 60 * minute) == "2 days ago"
+}

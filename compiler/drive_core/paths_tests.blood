@@ -1467,6 +1467,7 @@ test "WorkspaceStore.probe_origin_at: live, deleted, replaced, unmounted dev, an
 
         // Live checkout matches.
         assert WorkspaceStore.probe_origin_at(slot_fd) is .Live
+        assert WorkspaceStore.origin_path_at(slot_fd) == .Some(orig.physical_path.clone())
 
         // Unreadable parent (EACCES) stays Unknown instead of Deleted (POSIX non-root).
         if !(std.os.target() is .Windows) && dir_cache_euid() != 0 {
@@ -1480,6 +1481,7 @@ test "WorkspaceStore.probe_origin_at: live, deleted, replaced, unmounted dev, an
         // Replaced dir or file on the same device is Deleted; different dev is Unknown.
         let displaced = "$scratch/displaced"
         std.os.rename(repo, displaced)?
+        assert WorkspaceStore.origin_path_at(slot_fd) == .Some(orig.physical_path.clone())
         std.os.mkdir(repo, 0o700)?
         assert WorkspaceStore.probe_origin_at(slot_fd) is .Deleted
         let wrong_dev = WorkspaceOrigin {

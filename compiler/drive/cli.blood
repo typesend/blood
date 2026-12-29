@@ -708,6 +708,7 @@ priv fn drive_run_parsed(
             result = cli_annotate_superseded(move result, inv.format, disk, db, k2_store_dir(db))
         }
     }
+    if live && !inv.db_explicit && cache_may_trim(inv) { provide { std.sys.SystemFs } { cache_mark_used(db) } }
     let timed = attach_elapsed_and_stages(move result, prof, t_start)
     finish_drive_profile(mut tel, mut prof, prof_out, t_start, alloc_start, total_start, timed.code, resolved_id.image)
     timed
@@ -962,6 +963,7 @@ priv fn drive_route_with_db_origin(mut disk: blood.drive_core.Disk, args: Vec<st
     let scope = cmd_style_scope(inv.cmd)
     let route = drive_route_of(mut disk, inv)
     let executed_ok = !(route is .Refused)
+    let trim_cache = executed_ok && !(route is .NoStore) && cache_may_trim(inv)
     let out = drive_run_parsed(mut disk, inv, identity, route, t_entry)
     let non_error = out.code == 0u8 || (executed_ok && cli_exit_is_non_error(inv.cmd, out.code))
     let style_eligible: bool = match scope {
@@ -977,6 +979,7 @@ priv fn drive_route_with_db_origin(mut disk: blood.drive_core.Disk, args: Vec<st
         format,
         profile,
         style_eligible,
+        trim_cache,
     }
 }
 
@@ -1033,6 +1036,7 @@ pub fn main() -> u8 {
         }
         let text = format_terminal_output(out, streams)
         let _ = if out.to_stdout { try std.os.print(text) } else { try std.os.eprint(text) }
+        if out.trim_cache { provide { std.sys.SystemFs } { cache_trim_after_command() } }
         out.rendered.code
     }
 }

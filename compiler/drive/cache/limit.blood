@@ -1,0 +1,181 @@
+/// How big the user's Blood cache may get: where the limit comes from, `blood cache limit`, and the
+/// trim after every command that can grow the cache.
+///
+/// `BLOOD_CACHE_MAX_GB` wins, then the limit saved in the cache folder, then 10 GiB. A saved limit
+/// belongs to one cache, so another `BLOOD_CACHE_DIR` has its own.
+namespace blood.drive;
+
+/// One line under the cache root, in the words `blood cache limit` takes. No trim removes it.
+priv const CACHE_LIMIT_LEAF: str = "limit"
+priv const CACHE_LIMIT_ENV: str = "BLOOD_CACHE_MAX_GB"
+priv const CACHE_LIMIT_WANT: str = "a size such as 20GB, or off, or default"
+priv const CACHE_LIMIT_FROZEN_MSG: str = "--frozen cannot be used when setting `cache limit`"
+
+/// What `blood cache limit` was asked to do.
+@derive(Copy, std.Eq)
+pub enum CacheLimitChange {
+    Show
+    Set { gb: u64 }
+    Off
+    /// Forget the saved limit.
+    Default
+}
+
+@derive(Copy, std.Eq)
+pub enum CacheLimitSource { Default, Saved, Environment }
+
+pub struct CacheLimit {
+    priv cap: HostCacheCap
+    priv source: CacheLimitSource
+}
+
+@derive(std.Json)
+priv struct CacheLimitJson {
+    priv ok: bool
+    priv limit_bytes: Option<u64>
+    priv source: str
+}
+
+priv fn cache_limit_path(env: HostCacheEnv) -> Option<str> {
+    .Some(std.path.join_in(env.flavor, validated_cache_base(env)?, CACHE_LIMIT_LEAF))
+}
+
+/// The limit saved in the cache folder, `None` when there is none. A file that can't be read or
+/// holds something else is `.Invalid`: falling back to the default could delete what its owner
+/// meant to keep.
+priv fn cache_limit_saved(env: HostCacheEnv) -> Option<HostCacheCap> needs { std.sys.Fs } {
+    let path = cache_limit_path(env)?
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { .. } => return .Some(.Invalid { raw: "(unreadable)" })
+        std.Malformed { .. } => return .Some(.Invalid { raw: "(not text)" })
+    }
+    let line = text.trim()
+    match cache_limit_parse(line) {
+        .Some(.Set { gb }) => .Some(.Bytes { limit: host_cache_gb_to_bytes(gb) })
+        .Some(.Off) => .Some(.Disabled)
+        _ => .Some(.Invalid { raw: if line == "" { "(empty)" } else if line.len() > 32 { "(too long)" } else { line.clone() } })
+    }
+}
+
+priv fn cache_limit_in(env: HostCacheEnv) -> CacheLimit needs { std.os.Libc, std.sys.Fs } {
+    let raw = blood.drive_core.env_text(CACHE_LIMIT_ENV)
+    if raw.trim() != "" { return CacheLimit { cap: host_cache_cap_from(raw), source: .Environment } }
+    if cache_limit_saved(env) is .Some(cap) { return CacheLimit { cap, source: .Saved } }
+    CacheLimit { cap: host_cache_cap_from(""), source: .Default }
+}
+
+/// Why `limit` can't be used, if it can't.
+pub fn CacheLimit.problem(limit: CacheLimit, env: HostCacheEnv) -> Option<str> {
+    let .Invalid { raw } = limit.cap else { return .None }
+    if limit.source is .Environment { return .Some(invalid_cache_cap_message(raw)) }
+    let where_saved = cache_limit_path(env) ?? CACHE_LIMIT_LEAF
+    .Some(k2_sanitize_terminal_text("invalid cache limit '$raw' in $where_saved (set one with `blood cache limit 20GB`)", false))
+}
+
+pub fn CacheLimit.source_name(limit: CacheLimit) -> str {
+    match limit.source {
+        .Default => "default"
+        .Saved => "saved"
+        .Environment => CACHE_LIMIT_ENV
+    }
+}
+
+/// `20.0 GiB (saved)`, or `none (saved)` when nothing is trimmed.
+pub fn CacheLimit.describe(limit: CacheLimit) -> str {
+    let size = match limit.cap {
+        .Bytes { limit: bytes } => hc_format_bytes(bytes)
+        .Disabled => "none"
+        .Invalid { raw } => "invalid '$raw'"
+    }
+    "$size (${limit.source_name()})"
+}
+
+/// Trims the cache if it is over its limit. For a command that can grow the cache, once its answer
+/// is printed: nobody waits for it. Looks at most once every [[HOST_CACHE_AUTO_COOLDOWN_NS]], as
+/// the trim after a build does, and says so when it can't get under the limit.
+pub fn cache_trim_after_command() needs { std.os.Libc, std.sys.Fs } {
+    let .Some(stores) = ws_cache_dir_for(hc_current_env()) else { return }
+    host_cache_auto_prune_if_under(stores)
+}
+
+/// Marks the store `db` as used now. A command that finds every answer saved only reads, and a file
+/// system need not record that, so the checkout someone works in could look the longest unused.
+priv fn cache_mark_used(db: str) needs { std.sys.Fs } {
+    std.sys.Fs.set_times(db, .Omit, .Now) ?? ()
+}
+
+/// Whether `inv` may write to the cache at all, and so may trim it.
+priv fn cache_may_trim(inv: CliInvocation) -> bool { !inv.frozen && !inv.read_only_store }
+
+/// `20`, `20GB` or `20GiB`: Blood counts a GB as 1024 MiB everywhere. Not `0`, which means no limit
+/// in `BLOOD_CACHE_MAX_GB` and an empty cache in `cache prune --max-gb`.
+priv fn cache_limit_parse(word: str) -> Option<CacheLimitChange> {
+    let low = std.text.ascii_lower_str(word.trim())
+    if low == "off" { return .Some(.Off) }
+    if low == "default" { return .Some(.Default) }
+    let digits = if low.ends_with("gib") { low[0..low.len() - 3] } else if low.ends_with("gb") { low[0..low.len() - 2] } else { low[0..low.len()] }
+    let gb = host_cache_parse_u64_strict(digits)?
+    if gb == 0 { .None } else { .Some(.Set { gb }) }
+}
+
+/// Parses what follows `blood cache` when it isn't `prune`.
+priv fn parse_cache_setting(sub: str, mut pos: ArgCursor, split: SplitFlags) -> Command fails { CliError } {
+    if sub != "limit" && sub != "info" { fail CliError.BadOperand { verb: "cache", arg: sub.clone(), want: "prune, limit or info" } }
+    for flag in ["--max-gb", "--dry-run"] {
+        if split.switches.contains(flag) || split.values.lookup(flag) is .Some {
+            fail CliError.BadOperand { verb: "cache", arg: flag.clone(), want: "$flag only goes with `cache prune`", refusal: true }
+        }
+    }
+    let change: CacheLimitChange = if sub == "info" { .Show } else {
+        match cursor_next(mut pos) {
+            .Some(word) => cache_limit_parse(word) ?? fail CliError.BadOperand { verb: "cache", arg: word, want: CACHE_LIMIT_WANT }
+            .None => .Show
+        }
+    }
+    expect_done(mut pos, "cache")?
+    .Cache { req: if sub == "info" { .Info } else { .Limit { change } } }
+}
+
+/// `blood cache limit [20GB|off|default]`. Saving a limit removes nothing: the next command that can
+/// grow the cache trims to it, and `cache prune` does so now.
+priv fn exec_cache_limit(change: CacheLimitChange, read_only: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs } {
+    let env = hc_current_env()
+    if !(change is .Show) {
+        if read_only { return hc_render_err("`blood cache limit` cannot save a limit with --read-only-store", fmt) }
+        if cache_limit_save(env, change) is .Some(why) { return hc_render_err(why, fmt) }
+    }
+    let limit = cache_limit_in(env)
+    if limit.problem(env) is .Some(why) { return hc_render_err(why, fmt) }
+    if fmt is .Json {
+        let limit_bytes: Option<u64> = if limit.cap is .Bytes { limit: bytes } { .Some(bytes) } else { .None }
+        return blood.diag.Rendered.json(CacheLimitJson { ok: true, limit_bytes, source: limit.source_name() }, 0)
+    }
+    let ignored = if limit.source is .Environment && cache_limit_saved(env) is .Some(cap) {
+        "\nnote: $CACHE_LIMIT_ENV wins over the saved limit, ${CacheLimit { cap, source: .Saved }.describe()}"
+    } else { "" }
+    blood.diag.Rendered { text: "ok: cache limit: ${limit.describe()}$ignored\n", code: 0 }
+}
+
+/// Saves or forgets the limit, or says why it couldn't.
+priv fn cache_limit_save(env: HostCacheEnv, change: CacheLimitChange) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    let .Some(path) = cache_limit_path(env) else { return .Some("no usable cache folder to save a limit in") }
+    let line = match change {
+        .Show => return .None
+        .Set { gb } => "${gb}GB\n"
+        .Off => "off\n"
+        .Default => {
+            return try { std.sys.Fs.remove(path)?; .None } catch {
+                std.sys.IoError { kind: .NotFound, .. } => .None
+                std.sys.IoError { .. } => .Some("cannot remove $path")
+            }
+        }
+    }
+    try {
+        blood.drive_core.ensure_cache_dir(std.path.parent_in(env.flavor, path) ?? path)?
+        std.os.replace_file(path, std.bytes.of_str(line).view_of(), .RenameOnly)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some("cannot save the limit to $path (errno $code)")
+    }
+}

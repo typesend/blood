@@ -73,7 +73,7 @@ pub struct VerbSpec {
 pub const VERB_SPECS: [VerbSpec; 19] = [
     VerbSpec { kind: CommandVerb.New, verb: "new", args_help: "[PATH] [--name PKG] [--lib | --workspace]", flags: "--name= --lib --workspace", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec { kind: CommandVerb.Pkg, verb: "pkg", args_help: "add|remove|update|lock|fetch|why|info|search", flags: "--name= --test --path= --tag= --branch= --rev= --hash= --caps=+ --allow-ffi --allow-callback=+ --dry-run --offline", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false },
-    VerbSpec { kind: CommandVerb.Cache, verb: "cache", args_help: "prune [--max-gb N] [--dry-run]", flags: "--max-gb= --dry-run", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_store_branch: false },
+    VerbSpec { kind: CommandVerb.Cache, verb: "cache", args_help: "prune [--max-gb N] [--dry-run] | limit [SIZE|off|default] | info", flags: "--max-gb= --dry-run", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_store_branch: false },
     VerbSpec { kind: CommandVerb.Toolchain, verb: "toolchain", args_help: "install <ver> | list | default <ver> | use <ver>", flags: "", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec { kind: CommandVerb.Update, verb: "update", args_help: "[--check] [--offline]", flags: "--check --offline", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec {
@@ -168,6 +168,7 @@ pub enum Command {
     /// `k2-cache/presentations-v2`, `k2-cache/build/presentations-v2` and
     /// `k2-cache/targets/<64hex>/build/presentations-v2` caches under one shared byte budget,
     /// honoring `--db DIR`. It opens no `store_v2` session under `k2/`.
+    /// `blood cache limit` saves that budget, and `blood cache info` says what fills it.
     Cache { req: CacheRequest }
     /// `blood toolchain install|list|default|use`: manage installed compiler toolchains. Reads no store.
     Toolchain { args: Vec<str> }
@@ -1013,9 +1014,9 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
         }
         CommandVerb.Pkg => parse_pkg_command(mut pos, split)?
         CommandVerb.Cache => {
-            let sub = take_one(mut pos, "cache", "prune")?
+            let sub = take_one(mut pos, "cache", "prune, limit or info")?
+            if sub != "prune" { return parse_cache_setting(sub, mut pos, split)? }
             expect_done(mut pos, "cache")?
-            if sub != "prune" { fail CliError.BadOperand { verb: "cache", arg: sub, want: "prune" } }
             let max_gb: Option<u64> = match split.values.lookup("--max-gb") {
                 Option.Some(raw) => {
                     let n = match host_cache_parse_u64_strict(raw) {
@@ -2117,6 +2118,9 @@ pub fn parse_args(args: Vec<str>, default_db: str, default_format: blood.diag.Re
     }
     if frozen && cmd is Command.Cache { req: CacheRequest.Prune { dry_run: false, .. } } {
         fail CliError.BadOperand { verb: "cache", arg: "--frozen", want: CACHE_PRUNE_FROZEN_MSG, refusal: true }
+    }
+    if frozen && cmd is .Cache { req: .Limit { change } } && !(change is .Show) {
+        fail CliError.BadOperand { verb: "cache", arg: "--frozen", want: CACHE_LIMIT_FROZEN_MSG, refusal: true }
     }
     CliInvocation { db, branch, format, color, profile, errors, frozen, read_only_store, offline, db_explicit, db_from_flag: db_explicit, slot, branch_explicit, cmd, verb: verb_word.clone(), argv: args.clone() }
 }

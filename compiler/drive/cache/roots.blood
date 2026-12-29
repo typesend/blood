@@ -121,9 +121,13 @@ priv const HOST_CACHE_TRASH_PREFIX: str = ".prune-trash-"
 @derive(Copy)
 pub enum CacheRequest {
     Prune { max_gb: Option<u64> = Option.None, dry_run: bool = false }
+    /// Show or save the size limit.
+    Limit { change: CacheLimitChange }
+    /// Say what fills the cache.
+    Info
 }
 
-/// Parsed `BLOOD_CACHE_MAX_GB` setting.
+/// Parsed `BLOOD_CACHE_MAX_GB` setting, or the limit saved by `blood cache limit` (`limit.blood`).
 /// - Unset / empty: `Bytes` at `HOST_CACHE_DEFAULT_MAX_GB` (10 GiB).
 /// - `"0"`, `"off"`, or `"none"`: `Disabled` (matches `BLOOD_OBJ_CACHE`,
 ///   `BLOOD_STD_SNAPSHOT`, and `BLOOD_STD_STORE`).

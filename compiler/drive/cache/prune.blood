@@ -1319,7 +1319,7 @@ priv fn auto_prune_outcome_warning(limit: u64, outcome: Result<HostCachePruneRep
                     let noun = if report.skipped_busy_stores == 1 { "store" } else { "stores" }
                     "; ${report.skipped_busy_stores} busy $noun skipped"
                 } else { "" }
-                let msg = "warning: shared cache remains at $rem_s ($over $cap_s cap$busy_note; set BLOOD_CACHE_MAX_GB to adjust)"
+                let msg = "warning: shared cache remains at $rem_s ($over $cap_s cap$busy_note; change it with `blood cache limit` or BLOOD_CACHE_MAX_GB)"
                 .Some(k2_sanitize_terminal_text(move msg, false))
             } else {
                 .None
@@ -1395,10 +1395,15 @@ priv fn auto_prune_if_under_with_warning(dir: str, cap: HostCacheCap, now_ns: i6
 /// stay quiet.
 pub fn host_cache_auto_prune_if_under(dir: str) needs { std.os.Libc, std.sys.Fs } {
     if blood.drive_core.env_is_one("BLOOD_RT_NOCACHE") { return }
-    let cap = host_cache_cap_from(blood.drive_core.env_text("BLOOD_CACHE_MAX_GB"))
-    if cap is .Disabled { return }
-    let ctx = hc_ctx_new(hc_current_env())
-    if auto_prune_if_under_with_warning(dir, cap, std.rt.wall_ns(), mut ctx) is .Some(msg) {
+    let env = hc_current_env()
+    let limit = cache_limit_in(env)
+    if limit.cap is .Disabled { return }
+    if limit.source is .Saved && limit.problem(env) is .Some(why) {
+        emit_auto_prune_warning("warning: $why; automatic cache prune skipped")
+        return
+    }
+    let ctx = hc_ctx_new(move env)
+    if auto_prune_if_under_with_warning(dir, limit.cap, std.rt.wall_ns(), mut ctx) is .Some(msg) {
         emit_auto_prune_warning(msg)
     }
 }
@@ -1451,14 +1456,21 @@ priv fn hc_render_err(msg: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rend
 /// host `objs/` builds through `objs/.gate.lock` and `objs/.lease.lock` (see `objs_lease.blood`).
 /// An explicit `--max-gb 0` targets 0 bytes (pruning all eligible entries), while
 /// `BLOOD_CACHE_MAX_GB=0|off|none` disables pruning when `--max-gb` is omitted.
+/// `blood cache limit` and `blood cache info` are in `limit.blood` and `info.blood`.
 pub fn exec_cache(req: CacheRequest, read_only_store: bool, fmt: blood.diag.RenderFormat, db: str = "") -> blood.diag.Rendered needs { std.os.Libc } {
-    let CacheRequest.Prune { max_gb, dry_run } = req
+    let (max_gb, dry_run) = match req {
+        .Prune { max_gb, dry_run } => (max_gb, dry_run)
+        .Limit { change } => return provide { std.sys.SystemFs } { exec_cache_limit(change, read_only_store, fmt) }
+        .Info => return provide { std.sys.SystemFs } { exec_cache_info(fmt) }
+    }
     if read_only_store && !dry_run {
         return hc_render_err("`blood cache prune` cannot modify the cache with --read-only-store (pass --dry-run to inspect)", fmt)
     }
+    let env = hc_current_env()
+    let limit = provide { std.sys.SystemFs } { cache_limit_in(env) }
     let cap_bytes: u64 = match max_gb {
         .Some(gb) => host_cache_gb_to_bytes(gb)
-        .None => match host_cache_cap_from(blood.drive_core.env_text("BLOOD_CACHE_MAX_GB")) {
+        .None => match limit.cap {
             HostCacheCap.Bytes { limit } => limit
             HostCacheCap.Disabled => {
                 if fmt is blood.diag.RenderFormat.Json {
@@ -1469,20 +1481,20 @@ pub fn exec_cache(req: CacheRequest, read_only_store: bool, fmt: blood.diag.Rend
                         removed_entries: 0u64, scanned_entries: 0u64,
                     }, 0u8)
                 }
+                let off = if limit.source is .Environment { CACHE_LIMIT_ENV } else { "cache limit" }
                 let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty {
-                    .Some(.Clean { verb: "skipped", subject: "cache prune", extra: "BLOOD_CACHE_MAX_GB disabled" })
+                    .Some(.Clean { verb: "skipped", subject: "cache prune", extra: "$off disabled" })
                 } else { .None }
-                return blood.diag.Rendered { text: "ok: cache prune: skipped (BLOOD_CACHE_MAX_GB disabled)\n", code: 0, doc }
+                return blood.diag.Rendered { text: "ok: cache prune: skipped ($off disabled)\n", code: 0, doc }
             }
             HostCacheCap.Invalid { raw } => {
-                return hc_render_err(invalid_cache_cap_message(raw), fmt)
+                return hc_render_err(limit.problem(env) ?? raw, fmt)
             }
         }
     }
     let outcome: Result<HostCachePruneReport, HostCacheError> = provide { std.sys.SystemFs } {
         try {
-            let env = hc_current_env()
-            let ctx = hc_ctx_new(move env)
+            let ctx = hc_ctx_new(hc_current_env())
             let rep = hc_prune_with_project(db, cap_bytes, 0i64, std.rt.wall_ns(), dry_run, .Explicit, false, mut ctx)?
             Result<HostCachePruneReport, HostCacheError>.Ok(rep)
         } catch {
