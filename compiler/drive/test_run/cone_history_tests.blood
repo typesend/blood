@@ -206,6 +206,7 @@ test "two checkouts tell each other what the same code did, and a broken test ha
         assert ch_history(there, "app.b1") is .None
         // What is shared holds passes alone: no failure, and no checkout's path.
         for e in std.sys.Fs.list("$dir/cache/v1/cones")? { assert cone_verdict_read("$dir/cache/v1/cones/${e.name}", kv_hash("")) is .None && std.sys.Fs.lstat("$dir/cache/v1/cones/${e.name}")?.len < 100 }
+        assert cone_flaky("$dir/cache").len() == 0
     }
 }
 
@@ -236,6 +237,8 @@ test "a test that reads a file is known elsewhere once it failed, and a read-onl
         std.sys.Fs.write(turn, std.bytes.of_str("no"))?
         let back = ch_run("$dir/cache", "", "$dir/one")?
         assert ch_history(back, "app.turn") is .Some(h) && h.passed is .Some(p) && p.checkout == "$dir/two" && !h.code_is_all
+        let listed = cone_flaky("$dir/cache")
+        assert listed.len() == 1 && listed[0].name == "app.turn"
         // A store outside the user's cache keeps no history, and neither does a run that shares nothing.
         assert cone_cache_root("$dir/one/db") is .None
         blood.drive_core.host_set_knob("SHARED_VERDICTS", "0")

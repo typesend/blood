@@ -1130,6 +1130,7 @@ pub fn dispatch_test_plan_k2(inv: CliInvocation, identity: blood.emit.BinaryIden
     if inv.cmd is .Test { req: TestRequest { last: true, .. } } {
         return exec_test_last(inv.db, inv.format)
     }
+    if inv.cmd is .Test { req: TestRequest { flaky: true, .. } } { return exec_test_flaky(inv.format) }
     let disk = blood.drive_core.system_disk()
     let base_req = try { k2_test_request(inv)? } catch {
         HostRefusal { text, .. } => return k2_render(k2_rejected(inv, text), inv.format)

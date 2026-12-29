@@ -67,6 +67,8 @@ blood load --stage-only .
   thread timing or on something outside it. Find that; don't add a retry or a sleep.
 - `--failed` reruns the last failures, `--last` prints the last report, and `--slowest N` lists the
   slowest tests.
+- When the same code passed or failed before, here or in another checkout, a failing test says so.
+  `--flaky` lists the tests that have done both.
 
 ## Build options
 

@@ -1452,7 +1452,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         }
         if flag == "--trace" { return ["test", "--trace", "app.t"] }
         if flag == "--guard" { return ["test", "--guard", "app.t"] }
-        if flag == "--last" || flag == "--failed" || flag == "--list" { return ["test", flag.clone()] }
+        if flag == "--last" || flag == "--failed" || flag == "--list" || flag == "--flaky" { return ["test", flag.clone()] }
         return ["test", flag.clone(), "app.t"]
     }
     if verb == "run" {
@@ -1951,6 +1951,10 @@ test "cli_parse: blood test --slowest requires a positive integer and rejects --
         assert ok
         let msg = try { let _ = pa(argv)?; "" } catch { e => render_cli_error(e) }
         assert msg.starts_with("test: --slowest cannot combine with --list")
+    }
+    let bad_flaky: Vec<Vec<str>> = [["test", "--flaky", "app.t"], ["test", "--flaky", "-k", "a"], ["test", "--failed", "--flaky"]]
+    for argv in bad_flaky {
+        assert try { let _ = pa(argv)?; false } catch { e => e is CliError.BadOperand { arg: "--flaky", refusal: true, .. } }
     }
     let bad_last: Vec<Vec<str>> = [["test", "--last", "--slowest", "5"], ["test", "--slowest", "5", "--last"]]
     for argv in bad_last {
