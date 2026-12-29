@@ -1,0 +1,12 @@
+want: unknown
+why: the workspace doesn't compile today, so nothing can be compared
+says: with the old versions either
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { nothing_here() }
+-- p/lib.blood a --
+namespace p
+pub fn f() -> u64 { 1 }
+-- p/lib.blood b --
+namespace p
+pub fn f() -> u64 { 2 }

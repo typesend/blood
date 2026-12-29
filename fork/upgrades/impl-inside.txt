@@ -1,0 +1,14 @@
+want: affected
+why: only how a type prints changed, and the program prints it inside a type of its own
+-- app/lib.blood --
+namespace app
+@derive(Show) pub struct W { m: Vec<Option<p.M>> }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${W { m: [.Some(p.M { c: 1 })] }}\n")? }
+-- p/lib.blood a --
+namespace p
+pub struct M { pub c: u64 }
+impl std.Show for M { fn show(x: Self, mut s: str) { s.push("one") } }
+-- p/lib.blood b --
+namespace p
+pub struct M { pub c: u64 }
+impl std.Show for M { fn show(x: Self, mut s: str) { s.push("two") } }

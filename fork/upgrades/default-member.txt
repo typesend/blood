@@ -1,0 +1,22 @@
+want: affected
+why: the affected program is in a member that a bare command leaves out
+-- workspace.blood --
+Workspace { members: ["app/one", "app/two"], default: ["app/one"] }
+-- app/one/package.blood --
+Package { name: "one", deps: [PKG(p)] }
+-- app/two/package.blood --
+Package { name: "two", deps: [PKG(p)] }
+-- app/one/lib.blood --
+namespace one
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${p.g()}\n")? }
+-- app/two/lib.blood --
+namespace two
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${p.f()}\n")? }
+-- p/lib.blood a --
+namespace p
+pub fn f() -> u64 { 1 }
+pub fn g() -> u64 { 3 }
+-- p/lib.blood b --
+namespace p
+pub fn f() -> u64 { 2 }
+pub fn g() -> u64 { 3 }

@@ -1,0 +1,12 @@
+want: affected
+why: a field the program reads became private
+says: no longer compiles
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${p.O {}.n}\n")? }
+-- p/lib.blood a --
+namespace p
+pub struct O { pub n: u64 = 1 }
+-- p/lib.blood b --
+namespace p
+pub struct O { priv n: u64 = 1 }

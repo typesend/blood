@@ -1,0 +1,17 @@
+want: affected
+why: a package starts to write into the program's own namespace, which Blood refuses
+says: no longer compiles
+-- app/lib.blood --
+namespace shared
+priv struct Config { port: u64 }
+priv fn Config.default_port() -> u64 { 9000 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${Config.default_port()} ${p.f()}\n")? }
+-- p/lib.blood a --
+namespace p
+pub fn f() -> u64 { 1 }
+-- p/lib.blood b --
+namespace p
+pub fn f() -> u64 { 1 }
+namespace shared
+pub struct Config { pub port: u64 }
+pub fn Config.default_port() -> u64 { 8080 }

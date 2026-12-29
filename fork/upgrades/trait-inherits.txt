@@ -1,0 +1,15 @@
+want: affected
+why: a generic function of the package reaches the program's own type through a trait whose default changed
+-- app/lib.blood --
+namespace app
+pub struct T { pub n: u64 }
+impl p.N for T {}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${p.g(T { n: 1 })}\n")? }
+-- p/lib.blood a --
+namespace p
+pub trait N { fn nm(x: Self) -> u64 { 1 } }
+pub fn g<T: N>(t: T) -> u64 { t.nm() }
+-- p/lib.blood b --
+namespace p
+pub trait N { fn nm(x: Self) -> u64 { 2 } }
+pub fn g<T: N>(t: T) -> u64 { t.nm() }

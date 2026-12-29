@@ -1,0 +1,12 @@
+want: unaffected
+why: a real fix to easing curves in Blood's own `motion`, for a program that only uses its springs
+real: dab1ae3d6~1 dab1ae3d6
+package: motion pkg/motion
+-- app/package.blood --
+Package { name: "app", deps: [PKG(motion)] }
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = motion.Spring { duration: 0.5, bounce: 0.2 }
+    std.sys.Stdio.write_out("${motion.sample(s, 0.0, 0.0, 1.0, 0.1).x}\n")?
+}

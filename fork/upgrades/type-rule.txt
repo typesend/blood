@@ -1,0 +1,11 @@
+want: affected
+why: a refined type allows more
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${p.Q.check(150) is .Some(_)}\n")? }
+-- p/lib.blood a --
+namespace p
+pub type Q = u64 where self <= 100
+-- p/lib.blood b --
+namespace p
+pub type Q = u64 where self <= 200

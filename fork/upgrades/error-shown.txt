@@ -1,0 +1,14 @@
+want: unaffected
+why: an error the program never catches can now be printed, which an uncaught error doesn't use
+-- app/lib.blood --
+namespace app
+pub fn main() fails { p.E } { let _ = p.f()? }
+-- p/lib.blood a --
+namespace p
+pub struct E { pub n: u64 }
+pub fn f() -> u64 fails { E } { fail E { n: 7 } }
+-- p/lib.blood b --
+namespace p
+pub struct E { pub n: u64 }
+impl std.Show for E { fn show(x: Self, mut s: str) { s.push("shown!") } }
+pub fn f() -> u64 fails { E } { fail E { n: 7 } }

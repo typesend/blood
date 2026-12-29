@@ -1,0 +1,23 @@
+want: unaffected
+unhashed: yes
+why: the workspace links C of its own that can't be hashed, and the package that moved links none
+-- app/package.blood --
+Package { name: "app", deps: [PKG(p)], ffi: Ffi { symbols: ["app_magic"], common: Link { c_sources: ["m.c"] } } }
+-- app/m.c --
+#include <stdint.h>
+#include <string.h>
+uint64_t app_magic(uint64_t x) { return x + (__FILE__[0] == 0); }
+-- app/lib.blood --
+namespace app
+pub extern service C { fn magic(x: u64) -> u64 = "app_magic" }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = provide { C } { C.magic(p.f()) }
+    std.sys.Stdio.write_out("$n\n")?
+}
+-- p/lib.blood a --
+namespace p
+pub fn f() -> u64 { 1 }
+-- p/lib.blood b --
+namespace p
+pub fn f() -> u64 { 1 }
+pub fn g() -> u64 { 2 }

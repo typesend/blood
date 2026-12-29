@@ -1,0 +1,20 @@
+want: affected
+why: only how a type is hashed changed, and the program goes through a map keyed by it
+quiet: yes
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = Map.new<p.M, u64>()
+    for i in 0..9u64 { m.insert(p.M { c: i }, i) }
+    let s = ""
+    for k in m.keys_view() { s.push("${k.c} ") }
+    std.sys.Stdio.write_out("$s\n")?
+}
+-- p/lib.blood a --
+namespace p
+@derive(Eq) pub struct M { pub c: u64 }
+impl std.Hash for M { fn hash(x: Self) -> u64 { x.c } }
+-- p/lib.blood b --
+namespace p
+@derive(Eq) pub struct M { pub c: u64 }
+impl std.Hash for M { fn hash(x: Self) -> u64 { 7 } }

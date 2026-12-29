@@ -1,0 +1,13 @@
+want: affected
+why: two variants swapped places, and the program compares them
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { let x: p.C = .A
+    let y: p.C = .B
+    std.sys.Stdio.write_out("${x < y}\n")? }
+-- p/lib.blood a --
+namespace p
+@derive(Copy, Eq, Ord) pub enum C { A, B }
+-- p/lib.blood b --
+namespace p
+@derive(Copy, Eq, Ord) pub enum C { B, A }

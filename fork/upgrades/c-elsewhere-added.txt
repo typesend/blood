@@ -1,0 +1,24 @@
+want: unknown
+why: a package starts to depend on one that links C on Linux alone
+says: can't tell for Linux: the C that `q` links there changed
+-- app/package.blood --
+Package { name: "app", deps: [PKG(p, allow_ffi: true)] }
+-- workspace.blood --
+Workspace { members: ["app"], grants: [Grant { via: ["p", "q"], source: .Git { url: "REPO", path: "q" }, allow_ffi: true }] }
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${p.plain()}\n")? }
+-- p/lib.blood --
+namespace p
+pub fn plain() -> u64 { 7 }
+-- p/package.blood a --
+Package { name: "p" }
+-- p/package.blood b --
+Package { name: "p", deps: [PKG(q, allow_ffi: true)] }
+-- q/lib.blood b --
+namespace q
+pub fn g() -> u64 { 1 }
+-- q/package.blood b --
+Package { name: "q", ffi: Ffi { symbols: [], linux: Link { c_sources: ["m.c"] } } }
+-- q/m.c b --
+int q_x;

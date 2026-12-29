@@ -1,0 +1,21 @@
+want: affected
+why: a function the program quotes was edited
+-- app/lib.blood --
+namespace app
+pub fn see(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let body = quote { p.f() }
+    let ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.U64 })
+    std.meta.define(b, [], ty, body)
+}
+@deriver(app.see)
+pub trait Seen { fn seen() -> u64 }
+@derive(app.Seen)
+pub fn six() -> u32 { 6 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${Seen_for_six()}\n")? }
+-- p/lib.blood a --
+namespace p
+pub fn f() -> u64 { 1 }
+-- p/lib.blood b --
+namespace p
+pub fn f() -> u64 { 2 }

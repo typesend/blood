@@ -1,0 +1,19 @@
+want: affected
+why: a new trait makes a call ambiguous, and nothing the program used was edited
+says: no longer compiles
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { let m = p.M { c: 1 }
+    std.sys.Stdio.write_out("${m.nm()}\n")? }
+-- p/lib.blood a --
+namespace p
+pub trait N { fn nm(x: Self) -> u64 }
+pub struct M { pub c: u64 }
+impl N for M { fn nm(x: Self) -> u64 { 1 } }
+-- p/lib.blood b --
+namespace p
+pub trait N { fn nm(x: Self) -> u64 }
+pub trait O { fn nm(x: Self) -> u64 }
+pub struct M { pub c: u64 }
+impl N for M { fn nm(x: Self) -> u64 { 1 } }
+impl O for M { fn nm(x: Self) -> u64 { 2 } }

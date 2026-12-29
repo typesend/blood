@@ -1,0 +1,27 @@
+want: affected
+why: a service names another C symbol, in an operation that only Linux has
+quiet: yes
+-- app/package.blood --
+Package { name: "app", deps: [PKG(p, allow_ffi: true)] }
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = provide { p.C } { p.id() }
+    std.sys.Stdio.write_out("${n > 0}\n")?
+}
+-- p/package.blood --
+Package { name: "p", ffi: Ffi { symbols: ["getpid", "getppid", "getuid"] } }
+-- p/lib.blood a --
+namespace p
+pub extern service C {
+    @target(os: "linux") fn parent() -> i32 = "getppid"
+    fn own() -> i32 = "getpid"
+}
+pub fn id() -> i32 needs { C } { if std.os.target() is .Linux { C.parent() } else { C.own() } }
+-- p/lib.blood b --
+namespace p
+pub extern service C {
+    @target(os: "linux") fn parent() -> i32 = "getuid"
+    fn own() -> i32 = "getpid"
+}
+pub fn id() -> i32 needs { C } { if std.os.target() is .Linux { C.parent() } else { C.own() } }
