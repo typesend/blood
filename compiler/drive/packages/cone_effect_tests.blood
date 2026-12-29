@@ -1,0 +1,211 @@
+/// Tests for `cone_effect.blood`: what is copied to read a workspace twice, how the C two locks
+/// link is told apart, and how the answer reads. `fork/upgrades` holds whole upgrades.
+namespace blood.drive;
+
+priv fn ce_rows(n: u64) -> Vec<blood.cone.Reached> { [blood.cone.Reached { name: "app.t$i", bearing: "affected", through: ["p.f"] } for i in 0..n] }
+
+priv fn ce_affected() -> blood.cone.Effect {
+    blood.cone.Effect {
+        verdict: "affected", on_target: "affected", reasons: ["1 of the 9 package definitions you use changed"], target: "t", used: 9,
+        uses: blood.cone.Comparison { changed: [blood.cone.Change { name: "p.f", own: .Some(true) }], unchanged: 8 },
+        programs: [blood.cone.Reached { name: "app.a.main", bearing: "affected", through: ["p.f"] }, blood.cone.Reached { name: "app.b.main", bearing: "unaffected" }],
+        tests: ce_rows(2), test_count: 5, other_count: 3,
+    }
+}
+
+priv fn ce_lock(c: str) -> blood.drive_core.PackageLock {
+    blood.drive_core.PackageLock { deps: [blood.drive_core.LockedDep { name: "p", hash: "blake3:${c.repeat(64)}" }] }
+}
+
+/// What a workspace links when the package `p`, at the tree `c`, brings the flag `flag`.
+priv fn ce_link(c: str, flag: str = "", libs: Vec<str> = []) -> ConeLinkRead {
+    let link = blood.drive_core.LinkSpec { lib_dirs: ["/cache/pkgs/${c.repeat(64)}/lib"], libs: libs.clone() }
+    if flag != "" { link.ld_flags.push(flag.replace("TREE", c.repeat(64))) }
+    cone_link_read("app", false, link, ce_lock(c))
+}
+
+test "an affected workspace is told what changed and which of its programs and tests that reaches" {
+    let text = cone_effect_text(ce_affected())
+    assert text == """
+your code, on t:
+  affected: 1 of the 9 package definitions you use changed
+  changed, own code:
+    p.f
+  programs, 1 of 2:
+    app.a.main (through p.f)
+  programs it doesn't affect: app.b.main
+  tests, 2 of 5:
+    app.t0 (through p.f)
+    app.t1 (through p.f)
+
+"""
+    let many = cone_effect_text(blood.cone.Effect { tests: ce_rows(CONE_NAMES_SHOWN + 3u64), ..ce_affected() })
+    assert many.contains("app.t19 ") && !many.contains("app.t20 ") && many.contains("    and 3 more (`--json` lists all)\n")
+}
+
+test "an unaffected workspace gets one line, in words that fit what it uses" {
+    let e = blood.cone.Effect { verdict: "unaffected", on_target: "unaffected", target: "t", used: 9 }
+    assert cone_effect_text(e) == "your code, on t:\n  unaffected: none of the 9 package definitions you use changed, and the C you link is the same\n"
+    assert cone_effect_text(blood.cone.Effect { used: 1, ..e.clone() }).contains("  unaffected: the one package definition you use didn't change, and")
+    assert cone_effect_text(blood.cone.Effect { used: 0, ..e }).contains("  unaffected: you use no package definitions, and")
+    assert cone_effect_text(blood.cone.effect_of(.Unknown, "why")) == "your code:\n  can't tell: why\n"
+}
+
+test "unaffected here and changed on another platform is no success, and says which is which" {
+    let here = blood.cone.Effect { verdict: "unaffected", on_target: "unaffected", target: "t", used: 9 }
+    let found: Vec<blood.cone.Elsewhere> = [
+        blood.cone.Elsewhere { platform: "Linux", links: ["p"] },
+        blood.cone.Elsewhere { platform: "Windows", links: ["p"], exports: ["p", "q"] },
+    ]
+    let e = here.clone().with_elsewhere(found)
+    assert e.verdict == "unknown" && e.on_target == "unaffected"
+    assert cone_effect_text(e) == """
+your code:
+  unaffected on t: none of the 9 package definitions you use changed, and the C you link is the same
+  can't tell for Linux and Windows: the C that `p` links there changed
+  can't tell for Windows: C there can call a function of `p` and `q` that changed
+
+"""
+    let done = blood.diag.Rendered { text: "pkg: up\n", code: 0u8 }
+    assert cone_effect_attach(done.clone(), e, true, .Compact).code == CONE_EXIT_UNKNOWN
+    let reached = ce_affected().with_elsewhere(found)
+    assert reached.verdict == "affected" && cone_effect_attach(done, reached, true, .Compact).code == CONE_EXIT_AFFECTED
+    assert cone_effect_text(reached).contains("  affected on t: 1 of the 9 package definitions you use changed\n  can't tell for Linux")
+    assert here.with_elsewhere([]).verdict == "unaffected"
+}
+
+test "only when asked does the exit code say it, and can't tell is no success" {
+    let done = blood.diag.Rendered { text: "{\"ok\":true}\n", code: 0u8 }
+    let styled = blood.diag.Rendered { text: "pkg: same\n", code: 0u8, doc: .Some(.Show { text: "same" }) }
+    let still = cone_effect_attach(styled, blood.cone.effect_of(.Unaffected, CONE_NOTHING_MOVED), true, .Tty)
+    assert still.text == "pkg: same\n" && still.doc is .Some(_) && still.code == 0u8
+    for (bearing, want) in [(blood.cone.Bearing.Unaffected, 0u8), (.Unknown, CONE_EXIT_UNKNOWN), (.Affected, CONE_EXIT_AFFECTED)] {
+        let e = blood.cone.effect_of(bearing, "why")
+        assert cone_effect_attach(done.clone(), e, false, .Json).code == 0u8
+        let told = cone_effect_attach(done.clone(), e, true, .Json)
+        assert told.code == want && told.text.starts_with("{\"ok\":true,\"effect\":{\"verdict\":\"${bearing.text()}\"")
+        assert std.json.Value.parse(told.text.trim())?.is_object()
+        let plain = cone_effect_attach(blood.diag.Rendered { text: "pkg: up\n", code: 0u8 }, e, true, .Compact)
+        assert plain.code == want && plain.text.starts_with("pkg: up\nyour code:\n")
+        let update = Command.Pkg { req: .Update { req: PkgUpdateRequest { require_unaffected: true } } }
+        assert cli_exit_is_non_error(update, want) && !cli_exit_is_non_error(update, 1u8)
+        assert want == 0u8 || !cli_exit_is_non_error(.Pkg { req: .Update { req: PkgUpdateRequest {} } }, want)
+    }
+}
+
+test "`--require-unaffected` belongs to `pkg update` alone" {
+    let inv = parse_args(["pkg", "update", "--require-unaffected"], "db", .Compact)?
+    assert inv.cmd is .Pkg { req: .Update { req: PkgUpdateRequest { require_unaffected: true, dry_run: false } }, .. }
+    assert (try parse_args(["pkg", "lock", "--require-unaffected"], "db", .Compact)).is_err()
+}
+
+test "without an old lock nothing can be told, and with the same one nothing is read" {
+    provide { std.os.Libc } {
+        let none = cone_effect("/nowhere", .None, blood.drive_core.PackageLock {}, "new", ce_lock("a"), "/nowhere/blood", false)
+        assert none.verdict == "unknown"
+        let same = cone_effect("/nowhere", .Some("old"), ce_lock("a"), "old", ce_lock("a"), "/nowhere/blood", false)
+        assert same.verdict == "unaffected" && same.reasons == [CONE_NOTHING_MOVED] && cone_effect_text(same) == ""
+        let gone = cone_effect("/nowhere/at/all", .Some("old"), ce_lock("a"), "new", ce_lock("b"), "/nowhere/blood", false)
+        assert gone.verdict == "unknown"
+        assert cone_effect("/nowhere", .Some("old"), ce_lock("a"), "new", ce_lock("b"), "", false).verdict == "unknown"
+    }
+}
+
+/// One of Blood's own packages, as the release `version` pins it.
+priv fn ce_pinned(version: str) -> blood.drive_core.PackageLock {
+    blood.drive_core.PackageLock { deps: [blood.drive_core.LockedDep { name: "csv", url: PKG_OFFICIAL_REPO_URL, ref: "refs/tags/v$version", path: "pkg/csv", hash: "h" }] }
+}
+
+test "a lock from another Blood release is said to be that" {
+    assert cone_other_release(ce_pinned(blood.BLOOD_VERSION)) is .None
+    assert cone_other_release(ce_lock("a")) is .None
+    provide { std.os.Libc } {
+        let e = cone_effect("/nowhere", .Some("old"), ce_pinned("0.0.1"), "new", ce_pinned(blood.BLOOD_VERSION), "/nowhere/blood", false)
+        assert e.verdict == "unknown" && e.reasons[0u64].starts_with("package.lock is from Blood 0.0.1,")
+    }
+}
+
+test "the copy has what the workspace holds but hidden directories, and links that lead where they led" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let made = std.os.temp_dir("/tmp", "cone-effect-copy")?
+        defer { std.os.remove_all(made) ?? () }
+        let dir = std.sys.Fs.resolve(made)?
+        for path in ["ws/app/src", "ws/.git", "ws/app/.blood/store", "outside"] { std.sys.Fs.make_dir_all("$dir/$path")? }
+        for path in ["ws/workspace.blood", "ws/app/package.blood", "ws/app/src/lib.blood", "ws/app/.flags.h", "ws/.git/HEAD", "ws/app/.blood/store/k2", "outside/note"] { std.sys.Fs.write("$dir/$path", pkg_cli_bytes(path))? }
+        std.sys.Fs.symlink("../../outside/note", "$dir/ws/app/note")?
+        let manifests: Vec<str> = []
+        cone_effect_copy("$dir/ws", "$dir/copy", mut manifests)?
+        assert manifests == ["$dir/copy/app/package.blood"]
+        for path in ["workspace.blood", "app/src/lib.blood", "app/.flags.h"] { assert std.sys.Fs.read_text("$dir/copy/$path")? == "ws/$path" }
+        assert !std.sys.Fs.exists("$dir/copy/.git")? && !std.sys.Fs.exists("$dir/copy/app/.blood")?
+        assert std.sys.Fs.read_text("$dir/copy/app/note")? == "outside/note"
+        assert (try cone_effect_copy("$dir/none", "$dir/other", mut manifests)).is_err()
+    }
+}
+
+test "a manifest is put back to what the old lock pinned, and only where it asks for something else" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "cone-effect-repin")?
+        defer { std.os.remove_all(dir) ?? () }
+        let sha = "a".repeat(40)
+        let prior = blood.drive_core.PackageLock { deps: [
+            blood.drive_core.LockedDep { name: "p", url: "https://example.test/p", ref: "refs/tags/v1", rev: sha.clone(), hash: "h" },
+            blood.drive_core.LockedDep { name: "q", url: "https://example.test/q", rev: sha.clone(), hash: "h" },
+            blood.drive_core.LockedDep { name: "r", url: "https://example.test/r", ref: "refs/heads/main", rev: sha.clone(), hash: "h" },
+        ] }
+        let kept = "        Dep { name: \"r\", source: .Git { url: \"https://example.test/r\", branch: \"main\" } }\n        Dep { name: \"new\", source: .Git { url: \"https://example.test/n\", tag: \"v1\" } }\n"
+        let now = "Package {\n    name: \"app\"\n    deps: [\n        Dep { name: \"p\", source: .Git { url: \"https://example.test/p\", tag: \"v2\" }, caps: [.Fs] }\n$kept    ]\n    test_deps: [\n        Dep { name: \"q\", source: .Git { url: \"https://example.test/q\", rev: \"${"b".repeat(40)}\" } }\n    ]\n}\n"
+        std.sys.Fs.write("$dir/package.blood", pkg_cli_bytes(now))?
+        cone_effect_repin("$dir/package.blood", prior)
+        let was = std.sys.Fs.read_text("$dir/package.blood")?
+        assert was.contains("tag: \"v1\" }, caps: [.Fs]") && was.contains("rev: \"$sha\"") && was.contains(kept)
+        assert !was.contains("v2") && !was.contains("bbbb")
+        cone_effect_repin("$dir/package.blood", prior)
+        assert std.sys.Fs.read_text("$dir/package.blood")? == was
+    }
+}
+
+test "C is the same when only the place of an unchanged package is, and is read when a package moved" {
+    provide { std.os.Libc } {
+        assert cone_link_bearing(ce_link("a"), ce_link("a")).bearing is .Unaffected
+        // `p` moved, and links nothing: its tree is another one, and there is no C in it to differ.
+        let moved = cone_link_bearing(ce_link("a"), ce_link("b"))
+        assert moved.bearing is .Unaffected && ce_link("a").trees != ce_link("b").trees
+        assert cone_link_bearing(ce_link("a"), ce_link("b", "", ["z"])).bearing is .Affected
+        assert cone_link_bearing(ce_link("a", "-pthread"), ce_link("a")).bearing is .Affected
+        // A flag that leads into the package leads to files nothing here reads.
+        let flag = cone_link_bearing(ce_link("a", "-Wl,-rpath,/cache/pkgs/TREE/lib"), ce_link("b", "-Wl,-rpath,/cache/pkgs/TREE/lib"))
+        assert flag.bearing is .Unknown && flag.why.contains("linker flag")
+        assert cone_link_bearing(ce_link("a", "-Wl,-rpath,/cache/pkgs/TREE/lib"), ce_link("a", "-Wl,-rpath,/cache/pkgs/TREE/lib")).bearing is .Unaffected
+    }
+}
+
+test "a reading lists the workspace's own definitions, what each is, and what they reach elsewhere" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir("/tmp", "cone-uses")?
+        defer { std.os.remove_all(dir) ?? () }
+        b2b_put("$dir/ws", "workspace.blood", "Workspace { members: [\"app\", \"lib\"] }\n")
+        b2b_put("$dir/ws", "app/package.blood", "Package { name: \"app\", deps: [Dep { name: \"lib\" }] }\n")
+        b2b_put("$dir/ws", "app/main.blood", "namespace app\npub fn main() -> u64 { lib.f() }\npriv struct Point { x: u64 }\n")
+        b2b_put("$dir/ws", "app/main_tests.blood", "namespace app\ntest \"f\" { let _ = lib.f() }\nfn help() -> u64 { 1 }\n")
+        b2b_put("$dir/ws", "lib/package.blood", "Package { name: \"lib\" }\n")
+        b2b_put("$dir/ws", "lib/lib.blood", "namespace lib\npub fn f() -> u64 { 1 }\n")
+        let prof = blood.drive_core.RunProfile.with_sink(.Off)
+        let lib = QueryStd {}
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 1, c: 1, d: 77 }, "")?
+        let req = ConeRequest { targets: [], uses: true }
+        let out = exec_cone(CliInvocation { format: .Json, ..b2b_inv("$dir/db", .Hash { req: req.clone() }) }, "$dir/ws", mut lib, id, req, mut prof)?
+        std.r#test.assert_msg(out.code == 0u8, out.text)
+        let uses = std.json.decode<ConeReport>(out.text.trim())?.uses.clone() ?? blood.cone.Uses { target: "", mine: [], all: [] }
+        let mine: Vec<str> = [m.name.clone() for m in uses.mine]
+        mine.sort()
+        assert mine == ["app", "lib"] && uses.target != ""
+        let kinds: Vec<str> = ["${u.kind} ${u.name}" for u in uses.all if u.pkg == "app"]
+        kinds.sort()
+        assert kinds == ["fn app.help", "program app.main", "struct app.Point", "test app.f"]
+        for u in uses.all {
+            assert u.def.starts_with(blood.cone.DEF_PREFIX)
+            if u.name == "app.main" { assert (for i in u.refs { if uses.all[i].name == "lib.f" { break true } } else { false }) }
+        }
+    }
+}

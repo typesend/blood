@@ -11,6 +11,7 @@ namespace blood.drive;
 priv const CONE_RECORD_TIMEOUT_NS: u64 = 600000000000u64
 /// The longest reason kept in the file.
 priv const CONE_REASON_MAX: u64 = 200
+priv const CONE_CHILD_UNREADABLE: str = "`blood hash` printed something unreadable"
 
 /// What a package command may do with the sidecar. `Retry` also hashes again the packages an
 /// earlier run couldn't, which `Record` leaves as they are so `add` and `remove` don't pay for them.
@@ -77,6 +78,7 @@ priv fn exec_pkg_cone_lock(req: PkgRequest, offline: bool, frozen: bool, read_on
     let out = exec_pkg_with_opts(req, frozen, offline, fmt)
     if out.code != 0u8 || mode is .Leave { return out }
     let .Some((lock_text, lock)) = cone_record_locked(lock_path) else { return out }
+    let prior_text: Option<str> = match before { .Some((text, _)) => if text == "" { .None } else { .Some(text.clone()) }, .None => .None }
     let prior = match before { .Some((_, held)) => held, .None => blood.drive_core.PackageLock {} }
     let moved = cone_moved(prior, lock)
     let hasher: Option<ConeHasher> = if mode is .Report && moved.len() == 0u64 { .None } else { cone_record_hasher(ws_root, db) }
@@ -85,12 +87,15 @@ priv fn exec_pkg_cone_lock(req: PkgRequest, offline: bool, frozen: bool, read_on
         cone_record_report(ws_root, lock)
     } else {
         match hasher {
-            .Some(found) => cone_record_write(ConeSite { ws_root: ws_root.clone(), lock_text }, lock, prior.clone(), found, mode is .Retry, mut made)
+            .Some(found) => cone_record_write(ConeSite { ws_root: ws_root.clone(), lock_text: lock_text.clone() }, lock, prior.clone(), found, mode is .Retry, mut made)
             .None => ["note: ${blood.drive_core.CONE_LOCK_FILE} was not written: this compiler or its standard library can't be identified"]
         }
     }
     cone_record_say(notes)
-    cone_upgrade_attach(out, cone_upgrade(ws_root, prior, lock, recorded, made, hasher), fmt)
+    let listed = cone_upgrade_attach(out, cone_upgrade(ws_root, prior, lock, recorded, made, hasher), fmt)
+    let .Update { req: update } = req else { return listed }
+    let exe: str = match hasher { .Some(found) => found.exe.clone(), .None => "" }
+    cone_effect_attach(listed, cone_effect(ws_root, prior_text, prior, lock_text, lock, exe, !offline), update.require_unaffected, fmt)
 }
 
 priv fn cone_record_say(notes: Vec<str>) needs { std.os.Libc } {
@@ -353,26 +358,35 @@ priv fn cone_record_run(ws_root: str, lock: blood.drive_core.PackageLock, name: 
     defer { run_remove_tree_quiet(scratch) }
     let why = cone_record_scratch(ws_root, scratch, cone_record_closure(lock, name))
     if why != "" { return .Err(why) }
-    let cmd = std.sys.command(hasher.exe)
-    cmd.args = ["hash", "--defs", "--json", "--db", "$scratch/.blood/store", name.clone()]
-    cmd.cwd = scratch.clone()
+    match cone_child(hasher.exe, ["hash", "--defs", "--json", "--db", "$scratch/.blood/store", name.clone()], scratch) {
+        .Ok(text) => match try std.json.decode<ConeReport>(text) {
+            .Ok(report) => .Ok(report)
+            .Err(_) => .Err(CONE_CHILD_UNREADABLE)
+        }
+        .Err(fault) => .Err(fault.why.clone())
+    }
+}
+
+/// Why a child gave no answer. `refused` is true when it said no to what it was given, and false
+/// when it could not be asked.
+priv struct ConeChildFault { priv why: str, priv refused: bool = false }
+
+/// What this compiler prints for `args` in `dir`.
+priv fn cone_child(exe: str, args: Vec<str>, dir: str) -> Result<str, ConeChildFault> needs { std.os.Libc } {
+    let cmd = std.sys.command(exe)
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
     cmd.timeout_ns = CONE_RECORD_TIMEOUT_NS
     let ran: Option<std.sys.Output> = provide { std.sys.SystemProcess } { (try std.sys.Process.run_status(cmd)).ok() }
-    let .Some(out) = ran else { return .Err("cannot run the compiler") }
-    if out.timed_out { return .Err("hashing it took over ten minutes") }
-    let ok = match out.status { std.sys.Exit.Code { code } => code == 0, _ => false }
-    if ok {
-        return match try std.json.decode<ConeReport>(out.stdout.trim()) {
-            .Ok(report) => .Ok(report)
-            .Err(_) => .Err("`blood hash` printed something unreadable")
-        }
-    }
-    let said: str = match try std.json.decode<ConeChildFailure>(out.stdout.trim()) {
-        .Ok(failure) => if failure.diagnostics.len() != 0u64 { failure.diagnostics[0].clone() } else { failure.message.clone() }
-        .Err(_) => out.stderr.clone()
+    let .Some(out) = ran else { return .Err(ConeChildFault { why: "cannot run the compiler" }) }
+    if out.timed_out { return .Err(ConeChildFault { why: "it took over ten minutes" }) }
+    if out.status is std.sys.Exit.Code { code: 0 } { return .Ok(out.stdout.trim()) }
+    let (said, refused): (str, bool) = match try std.json.decode<ConeChildFailure>(out.stdout.trim()) {
+        .Ok(failure) => (if failure.diagnostics.len() != 0u64 { failure.diagnostics[0].clone() } else { failure.message.clone() }, true)
+        .Err(_) => (out.stderr.clone(), false)
     }
     let reason = cone_record_reason(said)
-    .Err(if reason == "" { "`blood hash` failed" } else { reason })
+    .Err(ConeChildFault { why: if reason == "" { "`blood ${args[0]}` failed" } else { reason }, refused })
 }
 
 /// The definitions of `names` that other packages can name, by label, each with its package.

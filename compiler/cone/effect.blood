@@ -1,0 +1,262 @@
+/// What new versions of some packages mean for the code that uses them. It compares two readings
+/// of one workspace, one with the old versions and one with the new, and reads no source, no store
+/// and no package itself.
+///
+/// Both readings must be made by one compiler against one `std`, for one target. A definition hash
+/// leaves those out, and the runtime, so the caller holds them equal and says for which the answer
+/// is. It leaves out linked C too, so what became of that is handed in as [[Linked]].
+namespace blood.cone;
+
+/// One definition of a workspace, or one its code reaches in a package or in `std`. `refs` and
+/// `loose` are places in the list it is in. One of `std` has neither, and no `own`.
+@derive(std.Json)
+pub struct Use {
+    pub name: str
+    pub pkg: str
+    /// `program` and `test` for what runs by itself, else what is declared: `fn`, `struct`, `impl`.
+    pub kind: str
+    pub def: str = ""
+    /// Why it has no `def`.
+    pub why: str = ""
+    /// The hash of what it says itself, without what it names.
+    pub own: str = ""
+    pub refs: Vec<u64> = []
+    pub loose: Vec<u64> = []
+}
+
+/// A function that C linked with the package `pkg` can call by `symbol`; `at` is its place in the list.
+@derive(std.Json)
+pub struct CalledBack { pub pkg: str, pub symbol: str, pub at: u64 }
+
+/// A package of the workspace's own, and one of its files.
+@derive(std.Json)
+pub struct Mine { pub name: str, pub path: str }
+
+/// One reading: every definition of the packages in `mine`, and all they reach.
+@derive(std.Json)
+pub struct Uses {
+    pub target: str
+    pub mine: Vec<Mine>
+    pub all: Vec<Use>
+    /// What C linked with one of the workspace's packages can call on `target`.
+    pub called_back: Vec<CalledBack> = []
+    /// What other packages export to C at all. Here `pkg` is the package that does.
+    pub exported: Vec<CalledBack> = []
+}
+
+/// Whether `pkg` is one of the workspace's own packages.
+pub fn Uses.owns(side: Uses, pkg: str) -> bool { for m in side.mine { if m.name == pkg { break true } } else { false } }
+
+/// How an upgrade bears on something. `Unknown` is never to be taken for `Unaffected`.
+@derive(Copy, Eq)
+pub enum Bearing { Unaffected, Unknown, Affected }
+
+pub fn Bearing.text(b: Bearing) -> str { match b { .Unaffected => "unaffected", .Unknown => "unknown", .Affected => "affected" } }
+
+/// The graver of two: something affected stays so, whatever else can't be told.
+pub fn Bearing.with(a: Bearing, b: Bearing) -> Bearing {
+    if a is .Affected || b is .Affected { .Affected } else if a is .Unknown || b is .Unknown { .Unknown } else { .Unaffected }
+}
+
+/// What became of the C that the package `pkg` links, for its tests or for everything else.
+pub struct Linked { pub pkg: str, pub tests: bool, pub bearing: Bearing, pub why: str = "" }
+
+/// One definition of the workspace and how the upgrade bears on it.
+@derive(std.Json, Eq)
+pub struct Reached { pub name: str, pub bearing: str, pub why: str = "", pub through: Vec<str> = [] }
+
+/// A platform that nothing here was read for, and what the upgrade changes there: the C that the
+/// packages in `links` link, and functions of those in `exports` that C can call.
+@derive(std.Json, Eq)
+pub struct Elsewhere { pub platform: str, pub links: Vec<str> = [], pub exports: Vec<str> = [] }
+
+/// The answer for a workspace. `programs` lists each one; `tests` and `others` only those the
+/// upgrade affects or may affect, out of `test_count` and `other_count`.
+@derive(std.Json)
+pub struct Effect {
+    /// The answer to act on. It is unknown when only `target` is unaffected.
+    pub verdict: str
+    /// Why, each reason once.
+    pub reasons: Vec<str> = []
+    pub target: str = ""
+    /// The answer for `target` alone, as every row's is.
+    pub on_target: str = ""
+    /// How many definitions of packages the workspace used with the old versions.
+    pub used: u64 = 0
+    /// What differs among those between the two versions.
+    pub uses: Comparison = Comparison {}
+    pub programs: Vec<Reached> = []
+    pub tests: Vec<Reached> = []
+    pub test_count: u64 = 0
+    pub others: Vec<Reached> = []
+    pub other_count: u64 = 0
+    /// Where else the upgrade changes C, so that what is said of `target` doesn't go for it.
+    pub elsewhere: Vec<Elsewhere> = []
+}
+
+/// An answer that goes for the whole workspace.
+pub fn effect_of(b: Bearing, why: str) -> Effect { Effect { verdict: b.text(), on_target: b.text(), reasons: [why.clone()] } }
+
+priv const CHANGED_SENSE: str = "the same source now names other definitions, or a package writes other code for it"
+priv const CAME_OR_WENT: str = "a package writes this definition with only one of the versions"
+priv const TWICE: str = "more than one definition has this name"
+
+/// The digest in a `def1:` value.
+pub fn def_of_text(def: str) -> Option<blood.Hash> {
+    if !def.starts_with(DEF_PREFIX) { return .None }
+    (try blood.Hash.from_hex(def[DEF_PREFIX.len()..def.len()])).ok()
+}
+
+priv fn callees(side: Uses, at: Vec<u64>) -> Vec<Callee> {
+    let out: Vec<Callee> = []
+    for i in at {
+        if i >= side.all.len() { continue }
+        if def_of_text(side.all[i].def) is .Some(code) { out.push(Callee { key: side.all[i].name.clone(), name: side.all[i].name.clone(), code }) }
+    }
+    out
+}
+
+/// Which definitions of `side` the workspace uses: all it reaches, itself or through what its C
+/// calls back. The others are there only because another platform's C might call them.
+priv fn used_of(side: Uses) -> Vec<bool> {
+    let used = [false for _ in 0..side.all.len()]
+    let queue: Vec<u64> = [i for i in 0..side.all.len() if side.owns(side.all[i].pkg)]
+    for c in side.called_back { queue.push(c.at) }
+    let at = 0u64
+    while at < queue.len() {
+        let i = queue[at]
+        at += 1
+        if i >= used.len() || used[i] { continue }
+        used[i] = true
+        for to in side.all[i].refs { queue.push(to) }
+        for to in side.all[i].loose { queue.push(to) }
+    }
+    used
+}
+
+/// The workspace's own definitions of `side`, or those it uses of its packages, as [[compare]] takes
+/// them. Linked C is judged apart, so nothing here differs in it.
+priv fn functions_of(side: Uses, mine: bool) -> Vec<Function> {
+    let out: Vec<Function> = []
+    let used = used_of(side)
+    for i in 0..side.all.len() {
+        let u = side.all[i]
+        if u.pkg == "std" || !used[i] || side.owns(u.pkg) != mine { continue }
+        let f = Function { name: u.name.clone(), note: u.why.clone(), def: def_of_text(u.def), def_linked: .Some(blood.zero_hash()) }
+        if (try blood.Hash.from_hex(u.own)).ok() is .Some(own) { f.def_detail = .Some(Detail { own, calls: callees(side, u.refs), loose: callees(side, u.loose) }) }
+        out.push(move f)
+    }
+    out
+}
+
+/// What the functions C calls back in `pkg` are, by symbol. `None` when one has no hash.
+priv fn called_back(side: Uses, pkg: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for c in side.called_back {
+        if c.pkg != pkg { continue }
+        if c.at >= side.all.len() || def_of_text(side.all[c.at].def) is .None { return .None }
+        out.push("${c.symbol} ${side.all[c.at].def}")
+    }
+    out.sort()
+    .Some(out)
+}
+
+/// How what runs beside a definition of `pkg` bears on it: the C it links and what that calls back.
+priv fn beside_bearing(old: Uses, new: Uses, links: Vec<Linked>, pkg: str, tests: bool) -> (Bearing, str) {
+    let found = for l in links { if l.pkg == pkg && l.tests == tests { break Option.Some(l.clone()) } } else { .None }
+    let .Some(link) = found else { return (.Unknown, "the C it links was not read") }
+    if link.bearing is .Affected { return (.Affected, link.why.clone()) }
+    match (called_back(old, pkg), called_back(new, pkg)) {
+        (.Some(a), .Some(b)) => if a != b { return (.Affected, "a function that its C calls back changed") }
+        _ => return (.Unknown, "a function that its C calls back has no hash")
+    }
+    (link.bearing, link.why.clone())
+}
+
+/// Places of the workspace's own definitions by name. A name it holds twice goes to `doubled`.
+priv fn mine_by_name(side: Uses, mut doubled: Set<str>) -> Map<str, u64> {
+    let out = Map.new<str, u64>()
+    for i in 0..side.all.len() {
+        let u = side.all[i]
+        if !side.owns(u.pkg) { continue }
+        if out.contains(u.name) { let _ = doubled.insert(u.name.clone()) } else { out.insert(u.name.clone(), i) }
+    }
+    out
+}
+
+/// How the upgrade from `old` to `new` bears on every definition of the workspace, and on all of it:
+/// the gravest of them. A definition is unaffected only if both hashes are there and equal, and so
+/// is what runs beside it.
+pub fn effect(old: Uses, new: Uses, links: Vec<Linked>) -> Effect {
+    let out = Effect { verdict: "", target: new.target.clone() }
+    if old.target != new.target { return effect_of(.Unknown, "the two versions were read for different targets") }
+    let held = functions_of(old, false)
+    out.used = held.len()
+    out.uses = compare(held, functions_of(new, false))
+    let through = Map.new<str, Change>()
+    for change in compare(functions_of(old, true), functions_of(new, true)).changed { through.insert(change.name.clone(), change.clone()) }
+
+    let doubled = Set.new<str>()
+    let before = mine_by_name(old, mut doubled)
+    let after = mine_by_name(new, mut doubled)
+    let names: Vec<str> = [n.clone() for n in after.keys_view()]
+    for n in before.keys_view() { if !after.contains(n) { names.push(n.clone()) } }
+    names.sort()
+    let beside = Map.new<str, (Bearing, str)>()
+    let all = Bearing.Unaffected
+    let changed = out.uses.changed.len() + out.uses.removed.len()
+    if changed != 0 { out.reasons.push(if out.used == 1 { "the one package definition you use changed" } else { "$changed of the ${out.used} package definitions you use changed" }) }
+    for name in names {
+        let u = match after.lookup(name) {
+            .Some(i) => new.all[i].clone()
+            .None => old.all[before.lookup(name) ?? continue].clone()
+        }
+        let is_test = u.kind == "test"
+        let key = "${u.pkg} $is_test"
+        if !beside.contains(key) { beside.insert(key.clone(), beside_bearing(old, new, links, u.pkg, is_test)) }
+        let (bearing, why) = beside.get_cloned(key) ?? (.Unknown, "")
+        let row = Reached { name: name.clone(), bearing: "" }
+        if doubled.contains(name) { bearing = bearing.with(.Unknown); row.why = TWICE }
+        else {
+            match (before.lookup(name), after.lookup(name)) {
+                (.Some(i), .Some(j)) => match (def_of_text(old.all[i].def), def_of_text(new.all[j].def)) {
+                    (.Some(a), .Some(b)) => if !a.eq(b) {
+                        if !(bearing is .Affected) { why = "" }
+                        bearing = .Affected
+                        if through.get_cloned(name) is .Some(change) {
+                            row.through = change.through.clone()
+                            if change.own is .Some(true) && why == "" { why = CHANGED_SENSE }
+                        }
+                    }
+                    (_, .None) => { if !(bearing is .Affected) { why = new.all[j].why.clone() }; bearing = bearing.with(.Unknown) }
+                    (.None, _) => { if !(bearing is .Affected) { why = old.all[i].why.clone() }; bearing = bearing.with(.Unknown) }
+                }
+                _ => { bearing = .Affected; why = CAME_OR_WENT }
+            }
+            if !(bearing is .Unaffected) { row.why = why.clone() }
+        }
+        row.bearing = bearing.text()
+        if row.why != "" && !out.reasons.contains(row.why) { out.reasons.push(row.why.clone()) }
+        all = all.with(bearing)
+        if u.kind == "program" { out.programs.push(move row) }
+        else if is_test {
+            out.test_count += 1
+            if !(bearing is .Unaffected) { out.tests.push(move row) }
+        } else {
+            out.other_count += 1
+            if !(bearing is .Unaffected) { out.others.push(move row) }
+        }
+    }
+    out.verdict = all.text()
+    out.on_target = all.text()
+    if names.len() == 0 { return effect_of(.Unknown, "this workspace has no code of its own to compare") }
+    out
+}
+
+/// `e` with what the upgrade changes on other platforms. Their C was not read as they compile it, so
+/// what that does can't be told, and a workspace that is unaffected here isn't known to be there.
+pub fn Effect.with_elsewhere(move e: Effect, found: Vec<Elsewhere>) -> Effect {
+    if found.len() != 0 && e.verdict == Bearing.Unaffected.text() { e.verdict = Bearing.Unknown.text() }
+    e.elsewhere = found.clone()
+    e
+}

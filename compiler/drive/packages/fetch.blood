@@ -27,6 +27,8 @@ pub struct PkgRemoveRequest {
 pub struct PkgUpdateRequest {
     name: Option<str> = Option.None
     dry_run: bool = false
+    /// Exit 4 when the update affects the workspace's own code and 3 when that can't be told.
+    require_unaffected: bool = false
 }
 
 pub enum PkgRequest {

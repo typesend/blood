@@ -226,16 +226,23 @@ priv fn cone_upgrade_attach(move out: blood.diag.Rendered, upgrades: Vec<ConeUpg
     blood.diag.Rendered { text: "${out.text}$report", code: out.code, compact_text: compact }
 }
 
-/// `blood pkg update --dry-run`: the report for the lock the command would write. Nothing in the
-/// workspace is written.
+/// `blood pkg update --dry-run`: the report for the lock the command would write, and what that
+/// means for the workspace's own code. Nothing in the workspace is written.
 priv fn cone_upgrade_dry_run(
     ws_root: str,
+    prior_text: Option<str>,
     prior: blood.drive_core.PackageLock,
+    lock_text: str,
     lock: blood.drive_core.PackageLock,
+    require_unaffected: bool,
+    online: bool,
     move out: blood.diag.Rendered,
     fmt: blood.diag.RenderFormat,
 ) -> blood.diag.Rendered needs { std.os.Libc } {
-    if cone_moved(prior, lock).len() == 0u64 { return out }
-    let upgrades = cone_upgrade(ws_root, prior, lock, cone_record_read(ws_root), [], cone_record_hasher(ws_root, ""))
-    cone_upgrade_attach(out, upgrades, fmt)
+    let hasher: Option<ConeHasher> = if prior == lock { .None } else { cone_record_hasher(ws_root, "") }
+    let exe: str = match hasher { .Some(found) => found.exe.clone(), .None => "" }
+    let listed = if cone_moved(prior, lock).len() == 0u64 { out } else {
+        cone_upgrade_attach(out, cone_upgrade(ws_root, prior, lock, cone_record_read(ws_root), [], hasher), fmt)
+    }
+    cone_effect_attach(listed, cone_effect(ws_root, prior_text, prior, lock_text, lock, exe, online), require_unaffected, fmt)
 }

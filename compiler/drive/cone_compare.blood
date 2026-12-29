@@ -31,6 +31,8 @@ priv struct ConeSide {
     priv late: bool = false
     /// `--defs`: hash every definition as written, and close nothing.
     priv defs_only: bool = false
+    /// `--uses`: read what the workspace's own packages reach, and close nothing.
+    priv uses: bool = false
     /// The binary being checked and what its record claims, for `--binary` alone.
     priv claim: Option<blood.cone.Record> = .None
     priv binary: str = ""
@@ -221,26 +223,12 @@ priv fn cone_def_beside(
     request: blood.query.QueryRequest,
     fmt: blood.diag.RenderFormat,
 ) -> Result<Result<blood.Hash, str>, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
-    let packages = link.ffi_packages.clone()
-    let symbols = link.native_callbacks.clone()
+    let called: Vec<ConeDef> = match cone_called_back(link, decls, ids, mut owner, fmt) {
+        .Ok(found) => [f.1.clone() for f in found]
+        .Err(refused) => return .Err(refused)
+    }
     let native = try { blood.emit.native_cone_digest(mut disk, blood.emit.native_link_from_spec(link.clone()))? } catch {
         fault => return .Ok(.Err("cannot follow the C it links: ${k2_emit_fault_label(fault)}"))
-    }
-    let called: Vec<ConeDef> = []
-    if symbols.len() != 0 {
-        for d in decls {
-            if !packages.contains(d.name.pkg) { continue }
-            let .Some(id) = ids.lookup(d.name) else { continue }
-            let .Ok(input) = qv2_member_form_result(mut owner, d.name, id) else { continue }
-            let def: Option<blood.Def> = try {
-                .Some(blood.ingest.hydrate_slot_def(input.form, input.targets)?)
-            } catch {
-                blood.Unsupported => .None
-                blood.drive_core.Corrupt => return .Err(cone_error("cone_gap", "a stored definition is corrupt", fmt))
-            }
-            let .Some(blood.Def { kind: .Fn { func }, .. }) = def else { continue }
-            if func.export_name is .Some(symbol) && symbols.contains(symbol) { called.push(ConeDef { name: d.name.clone(), id, kind: "fn" }) }
-        }
     }
     let hashes: Vec<blood.Hash> = []
     if called.len() != 0 {

@@ -72,7 +72,7 @@ pub struct VerbSpec {
 
 pub const VERB_SPECS: [VerbSpec; 19] = [
     VerbSpec { kind: CommandVerb.New, verb: "new", args_help: "[PATH] [--name PKG] [--lib | --workspace]", flags: "--name= --lib --workspace", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
-    VerbSpec { kind: CommandVerb.Pkg, verb: "pkg", args_help: "add|remove|update|lock|fetch|why|info|search", flags: "--name= --test --path= --tag= --branch= --rev= --hash= --caps=+ --allow-ffi --allow-callback=+ --dry-run --offline", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false },
+    VerbSpec { kind: CommandVerb.Pkg, verb: "pkg", args_help: "add|remove|update|lock|fetch|why|info|search", flags: "--name= --test --path= --tag= --branch= --rev= --hash= --caps=+ --allow-ffi --allow-callback=+ --dry-run --offline --require-unaffected", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false },
     VerbSpec { kind: CommandVerb.Cache, verb: "cache", args_help: "prune [--max-gb N] [--dry-run] | limit [SIZE|off|default] | info", flags: "--max-gb= --dry-run", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_store_branch: false },
     VerbSpec { kind: CommandVerb.Toolchain, verb: "toolchain", args_help: "install <ver> | list | default <ver> | use <ver>", flags: "", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec { kind: CommandVerb.Update, verb: "update", args_help: "[--check] [--offline]", flags: "--check --offline", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
@@ -96,7 +96,7 @@ pub const VERB_SPECS: [VerbSpec; 19] = [
     VerbSpec { kind: .Build, verb: "build", args_help: "[ENTRY] [-o OUT] [--dev | --release] [--emit exe|dylib|cdylib|staticlib|ir | --export-rt] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--pgo off|generate[=DIR]|use=PATH] [--asan | --tsan | --ubsan] [--symbols] [--emit-header PATH] [--rt-prefix NAME] [--state-type TYPE] [--target TRIPLE] [--wasm-stack-size BYTES] [--offline]", flags: "--dev --release --emit= --export-rt --opt= --lto= --pgo= --asan --tsan --ubsan --symbols --emit-header= --rt-prefix= --state-type= -o= --target= --wasm-stack-size= --offline", hidden_flags: "--strip-blame --no-fallback --dylib --cdylib --staticlib --emit-ir --std-store=", store_policy: .SyncWorkspace, stage: .Emit, identity: true },
     VerbSpec { kind: CommandVerb.Run, verb: "run", args_help: "[--dev | --release] [--symbols] [--target TRIPLE] [--offline] [ENTRY | FILE.blood] [-- ARGS...]", flags: "--dev --release --symbols --target= --offline", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.Emit, identity: true, supports_json: false },
     VerbSpec { kind: CommandVerb.Profile, verb: "profile", args_help: "[ENTRY|TARGET...] [--bin PATH] [--profdata PATH] [--cdylib] [--static] [--release] [--sample] [--lines] [--callers SUBSTR] [--sampler MODE] [--folded PATH] [--samply] [--prove] [--alloc] [--heap-live] [--against CMD] [--threads LIST] [--fn SUBSTR] [--asm] [--diff-asm PATH[:SYM]] [--mca] [--limit N] [--runs N] [--warmup N] [--allow-exit CODES] [--no-checksum] [--bytes N] [--sums TSV] [--save TAG|PATH] [--compare TAG|PATH] [--target TRIPLE] [-- ARGS...]", flags: "--bin= --cdylib --static --release --sample --lines --callers= --sampler= --folded= --samply --prove --against= --asm --diff-asm= --mca --alloc --heap-live --threads= --fn= --limit= --runs= --warmup= --allow-exit= --no-checksum --bytes= --sums= --save= --compare= --target= --profdata=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
-    VerbSpec { kind: .Hash, verb: "hash", args_help: "NAME|FILE|DIR|PKG... [--compare REF | --binary FILE | --defs]", flags: "--compare= --binary= --defs", store_policy: .SyncWorkspace, stage: .Check, identity: true },
+    VerbSpec { kind: .Hash, verb: "hash", args_help: "NAME|FILE|DIR|PKG... [--compare REF | --binary FILE | --defs] | --uses", flags: "--compare= --binary= --defs --uses", store_policy: .SyncWorkspace, stage: .Check, identity: true },
     VerbSpec { kind: CommandVerb.Map, verb: "map", args_help: "[PATH|GLOB...] [--in DIR]... [--file PATH]... [--sig] [--docs] [--deps] [--hotspots] [--smells] [--outline] [--kind fn|type|trait|impl|test] [--names] [--all] [--limit N]", flags: "--sig --docs --deps --hotspots --smells --outline --kind= --names --all --in=+ --file=+ --limit=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
     VerbSpec { kind: CommandVerb.Guide, verb: "guide", args_help: "[topic|list]", flags: "", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec {
@@ -777,8 +777,9 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
         .Hash => {
             let compare = bench_opt_path(verb, "--compare", split.values.lookup("--compare"))?
             let binary = split.values.lookup("--binary") ?? ""
-            if split.positionals.len() == 0 && binary == "" { fail CliError.MissingOperand { verb: verb.clone(), what: "NAME, FILE, DIR or PKG" } }
-            Command.Hash { req: ConeRequest { targets: split.positionals.clone(), compare, binary, defs: split.switches.contains("--defs") } }
+            let uses = split.switches.contains("--uses")
+            if split.positionals.len() == 0 && binary == "" && !uses { fail CliError.MissingOperand { verb: verb.clone(), what: "NAME, FILE, DIR or PKG" } }
+            Command.Hash { req: ConeRequest { targets: split.positionals.clone(), compare, binary, defs: split.switches.contains("--defs"), uses } }
         }
         CommandVerb.Profile => {
             let bin_opt: Option<str> = match split.values.lookup("--bin") {
@@ -1476,6 +1477,10 @@ priv fn verb_help_notes(word: str) -> Vec<str> {
         "pkg" => [
             "pkg does not open a store; --branch names pkg add's dependency git branch, and every other pkg subcommand rejects it.",
             "pkg search [QUERY...] searches the built-in first-party package catalog offline (no workspace needed; omit QUERY to list all).",
+            "pkg update [NAME] [--dry-run] also says which of your own programs and tests the update affects. With --require-unaffected it exits 0 only if none is, 3 if that can't be told and 4 if some are (1 and 2 still mean that the update failed).",
+        ]
+        "hash" => [
+            "--uses reads every package of the workspace and lists what your own code reaches in other packages; with --json, also your own definitions and what each names.",
         ]
         "update" => [
             "Checks https://anoma.ly/release/blood/cli/stable.json on demand only (no background checks), sending only User-Agent and If-None-Match. Downloads from GitHub Releases and requires both SHA-256 digests to match.",
@@ -2867,7 +2872,7 @@ priv fn parse_pkg_command(mut pos: ArgCursor, split: SplitFlags) -> Command fail
         }
     }
     if sub == "update" {
-        pkg_check_allowed_flags(sub, split, ["--dry-run", "--offline"])?
+        pkg_check_allowed_flags(sub, split, ["--dry-run", "--offline", "--require-unaffected"])?
         let name = match cursor_next(mut pos) {
             Option.Some(n) => {
                 if n == "" { fail CliError.BadOperand { verb: "pkg update", arg: n, want: "a non-empty dependency name" } }
@@ -2881,6 +2886,7 @@ priv fn parse_pkg_command(mut pos: ArgCursor, split: SplitFlags) -> Command fail
                 req: PkgUpdateRequest {
                     name,
                     dry_run: split.switches.contains("--dry-run"),
+                    require_unaffected: split.switches.contains("--require-unaffected"),
                 },
             },
             offline: split.switches.contains("--offline"),

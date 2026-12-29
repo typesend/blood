@@ -1,0 +1,106 @@
+/// Tests for `effect.blood`: what an upgrade is said to mean, over readings that are made up.
+namespace blood.cone;
+
+priv fn ef_hash(n: u64) -> blood.Hash { blood.digest("blood.cone.test", blood_core.packed(n).view_of()) }
+
+/// A definition with hash `def` and own part `own`, naming `refs`. `def` 0 is one that has no hash.
+priv fn ef_use(name: str, def: u64, own: u64, refs: Vec<u64> = [], kind: str = "fn") -> Use {
+    let out = Use { name: name.clone(), pkg: name.split(".")[0].clone(), kind: kind.clone(), own: ef_hash(own).hex(), refs: refs.clone() }
+    if def == 0 { out.why = "not followed" } else { out.def = def_text(ef_hash(def)) }
+    out
+}
+
+priv fn ef_side(all: Vec<Use>, called_back: Vec<CalledBack> = []) -> Uses {
+    Uses { target: "t", mine: [Mine { name: "app", path: "app/lib.blood" }], all: all.clone(), called_back: called_back.clone() }
+}
+
+/// The C of `app`, for its tests and for the rest.
+priv fn ef_links(b: Bearing, tests: Bearing = .Unaffected) -> Vec<Linked> {
+    [Linked { pkg: "app", tests: false, bearing: b, why: "the C" }, Linked { pkg: "app", tests: true, bearing: tests, why: "the C of tests" }]
+}
+
+/// `app.main` calls `p.f`, which calls `p.g`; the test `app.t` calls `p.h`.
+priv fn ef_app(main: u64, f: u64, g: u64, t: u64, h: u64) -> Vec<Use> {
+    [
+        ef_use("app.main", main, 1, [1], "program"),
+        ef_use("p.f", f, 2, [2]),
+        ef_use("p.g", g, 100 + g),
+        ef_use("app.t", t, 4, [4], "test"),
+        ef_use("p.h", h, 100 + h),
+        ef_use("std.x", 9, 9),
+    ]
+}
+
+test "an upgrade that changes nothing reached is unaffected, and counts what is used" {
+    let side = ef_side(ef_app(11, 12, 13, 14, 15))
+    let e = effect(side, side, ef_links(.Unaffected))
+    assert e.verdict == "unaffected" && e.reasons == [] && e.used == 3
+    assert e.programs == [Reached { name: "app.main", bearing: "unaffected" }]
+    assert e.tests == [] && e.test_count == 1 && e.other_count == 0
+}
+
+test "each program and test is told apart, with what the change came through" {
+    let e = effect(ef_side(ef_app(11, 12, 13, 14, 15)), ef_side(ef_app(21, 22, 23, 14, 15)), ef_links(.Unaffected))
+    assert e.verdict == "affected" && e.reasons == ["2 of the 3 package definitions you use changed"]
+    assert e.programs == [Reached { name: "app.main", bearing: "affected", through: ["p.f"] }]
+    assert e.tests == []
+    let changed: Vec<str> = ["${c.name} ${c.own is .Some(true)}" for c in e.uses.changed]
+    assert changed == ["p.f false", "p.g true"]
+}
+
+test "a definition without a hash on either side is unknown, and only something affected outweighs it" {
+    let whole = ef_side(ef_app(11, 12, 13, 14, 15))
+    for (old, new) in [(ef_app(11, 12, 13, 14, 15), ef_app(11, 12, 13, 0, 0)), (ef_app(11, 12, 13, 0, 0), ef_app(11, 12, 13, 14, 15)), (ef_app(11, 12, 13, 0, 0), ef_app(11, 12, 13, 0, 0))] {
+        let e = effect(ef_side(old), ef_side(new), ef_links(.Unaffected))
+        assert e.verdict == "unknown" && e.reasons == ["not followed"]
+        assert e.tests == [Reached { name: "app.t", bearing: "unknown", why: "not followed" }]
+        assert e.programs[0].bearing == "unaffected"
+    }
+    let both = effect(whole, ef_side(ef_app(21, 22, 23, 0, 0)), ef_links(.Unaffected))
+    assert both.verdict == "affected" && both.tests[0].bearing == "unknown"
+    let damaged = ef_app(11, 12, 13, 14, 15)
+    damaged[0].def = "def1:00"
+    assert effect(ef_side(damaged), ef_side(damaged), ef_links(.Unaffected)).verdict == "unknown"
+}
+
+test "C that changed or can't be read counts for what links it, and only for that" {
+    let side = ef_side(ef_app(11, 12, 13, 14, 15))
+    let changed = effect(side, side, ef_links(.Affected))
+    assert changed.verdict == "affected" && changed.reasons == ["the C"]
+    assert changed.programs[0].bearing == "affected" && changed.tests == []
+    let unread = effect(side, side, ef_links(.Unaffected, .Unknown))
+    assert unread.verdict == "unknown" && unread.programs[0].bearing == "unaffected" && unread.tests[0].why == "the C of tests"
+    assert effect(side, side, []).verdict == "unknown"
+}
+
+test "a function that C calls back counts, whatever calls the C" {
+    let back: Vec<CalledBack> = [CalledBack { pkg: "app", symbol: "cb", at: 4 }]
+    let old = ef_side(ef_app(11, 12, 13, 14, 15), back)
+    assert effect(old, old, ef_links(.Unaffected)).verdict == "unaffected"
+    let edited = effect(old, ef_side(ef_app(11, 12, 13, 14, 25), back), ef_links(.Unaffected))
+    assert edited.programs[0].bearing == "affected" && edited.programs[0].why == "a function that its C calls back changed"
+    let moved = effect(old, ef_side(ef_app(11, 12, 13, 14, 15), [CalledBack { pkg: "app", symbol: "other", at: 4 }]), ef_links(.Unaffected))
+    assert moved.verdict == "affected"
+    let hidden = effect(old, ef_side(ef_app(11, 12, 13, 14, 0), back), ef_links(.Unaffected))
+    assert hidden.programs[0].bearing == "unknown"
+}
+
+test "source that means something else, or that a package writes, is affected though nothing used was edited" {
+    let old: Vec<Use> = [ef_use("app.main", 11, 1, [1], "program"), ef_use("p.f", 12, 2)]
+    let resolved = effect(ef_side(old), ef_side([ef_use("app.main", 21, 3, [1], "program"), ef_use("p.new", 13, 4)]), ef_links(.Unaffected))
+    assert resolved.verdict == "affected" && resolved.reasons == ["the one package definition you use changed", CHANGED_SENSE]
+    let written: Vec<Use> = [ef_use("app.main", 11, 1, [1], "program"), ef_use("p.f", 12, 2), ef_use("app.Seen_for_T", 5, 5, [], "impl")]
+    for (a, b) in [(old.clone(), written.clone()), (written, old)] {
+        let e = effect(ef_side(a), ef_side(b), ef_links(.Unaffected))
+        assert e.verdict == "affected" && e.others == [Reached { name: "app.Seen_for_T", bearing: "affected", why: CAME_OR_WENT }]
+    }
+}
+
+test "what can't be matched or was read apart is unknown, never unaffected" {
+    let twice = ef_side([ef_use("app.f", 1, 1), ef_use("app.f", 1, 1)])
+    assert effect(twice, twice, ef_links(.Unaffected)).verdict == "unknown"
+    let none = ef_side([ef_use("p.f", 1, 1)])
+    assert effect(none, none, ef_links(.Unaffected)).verdict == "unknown"
+    let here = ef_side(ef_app(11, 12, 13, 14, 15))
+    assert effect(here, Uses { target: "u", ..here.clone() }, ef_links(.Unaffected)).verdict == "unknown"
+}

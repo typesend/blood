@@ -1361,6 +1361,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
     if verb == "load" { return ["load", flag.clone(), "."] }
     if verb == "hash" && flag == "--binary" { return ["hash", "--binary", "app"] }
     if verb == "hash" && flag == "--defs" { return ["hash", "--defs", "app.main"] }
+    if verb == "pkg" && flag == "--require-unaffected" { return ["pkg", "update", "--require-unaffected"] }
     if verb == "lint" {
         if flag == "--dry-run" { return ["lint", "--fix", "--dry-run"] }
         if flag == "--entry" { return ["lint", "--dead", "--entry", "app.main"] }
