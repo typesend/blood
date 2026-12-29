@@ -206,6 +206,15 @@ pub fn HumanDoc.with_elapsed(move doc: HumanDoc, time: str, stages: Vec<BuildSta
     }
 }
 
+/// `doc` with `text` as its last lines, or `None` for a document that has no place for them.
+pub fn HumanDoc.followed_by(move doc: HumanDoc, text: str) -> Option<HumanDoc> {
+    match move doc {
+        .PkgMutate { verb, dep, dry_run, unchanged, manifest_changed, lock_changed, rendered_dep, added, updated, removed, after } =>
+            .Some(.PkgMutate { verb, dep, dry_run, unchanged, manifest_changed, lock_changed, rendered_dep, added, updated, removed, after: "$after$text" })
+        _ => .None
+    }
+}
+
 priv fn thin_rule(w: u64) -> StyledLine {
     let line = StyledLine.empty()
     line.push(std.text.repeat("─", w), Style.of(.Fnt))

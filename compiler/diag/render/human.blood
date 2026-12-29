@@ -166,7 +166,7 @@ pub enum HumanDoc {
     Build { name: str, out_path: str, size_bytes: Option<u64> = .None, triple: str = "", profile: str = "", unchanged: bool = false, time: str = "", stages: Vec<BuildStageRow> = [] }
     TestReceipt { groups: Vec<TestGroupRow>, failures: Vec<DiagFrame>, passed: u64, cached: u64, failed: u64, skipped: u64, refused: u64, omitted: u64, slowest: Vec<TestSlowRow>, notes: Vec<str>, time: str = "" }
     PkgAuthority { cmd: str, manifest: str, caps: Vec<str>, rows: Vec<PkgCapRow>, snippets: Vec<PkgGrantSnippet> }
-    PkgMutate { verb: str, dep: str, dry_run: bool, unchanged: bool, manifest_changed: bool, lock_changed: bool, rendered_dep: str, added: Vec<PkgMutateRow>, updated: Vec<PkgUpdateRow>, removed: Vec<PkgMutateRow> }
+    PkgMutate { verb: str, dep: str, dry_run: bool, unchanged: bool, manifest_changed: bool, lock_changed: bool, rendered_dep: str, added: Vec<PkgMutateRow>, updated: Vec<PkgUpdateRow>, removed: Vec<PkgMutateRow>, after: str = "" }
     HelpAll { version: str, groups: Vec<HelpGroupDoc>, global_flags: Vec<str> }
     VerbHelp { verb: str, args_help: str, blurb: str = "", notes: Vec<str> = [], flags: Vec<str> = [], global_flags: Vec<str> = [] }
     Version { version: str, compiler: str, store: str, host: str }
@@ -2920,8 +2920,15 @@ pub fn render_human_doc(doc: HumanDoc, width: u64, depth: std.sys.ColorDepth) ->
             render_test_receipt_doc(groups, failures, passed, cached, failed, skipped, refused, omitted, slowest, notes, time, w, styled)
         HumanDoc.PkgAuthority { cmd, manifest, caps, rows, snippets } =>
             render_pkg_authority_doc(cmd, manifest, caps, rows, snippets, w, styled)
-        HumanDoc.PkgMutate { verb, dep, dry_run, unchanged, manifest_changed, lock_changed, rendered_dep, added, updated, removed } =>
-            render_pkg_mutate_doc(verb, dep, dry_run, unchanged, manifest_changed, lock_changed, rendered_dep, added, updated, removed, w)
+        HumanDoc.PkgMutate { verb, dep, dry_run, unchanged, manifest_changed, lock_changed, rendered_dep, added, updated, removed, after } => {
+            let out = render_pkg_mutate_doc(verb, dep, dry_run, unchanged, manifest_changed, lock_changed, rendered_dep, added, updated, removed, w)
+            for text in after.lines() {
+                let line = StyledLine.empty()
+                line.push_plain(text.clone())
+                out.push(sanitize_styled_line(line, true))
+            }
+            out
+        }
         .HelpAll { version, groups, global_flags } => render_help_all_doc(version, groups, global_flags, w)
         .VerbHelp { verb, args_help, blurb, notes, flags, global_flags } =>
             render_verb_help_doc(verb, args_help, blurb, notes, flags, global_flags, w)
