@@ -1045,6 +1045,8 @@ priv fn extra_cache_roots_under(flavor: std.path.PathFlavor, base: str) -> Vec<(
         (std.path.join_in(flavor, tc, VERDICT_CC_MEMO_LEAF), .ToolchainK2Cc),
         // The same grammar: small files named by 64 hex digits, each rebuilt by one test run.
         (join_cache_subdirs(flavor, base, CONE_VERDICT_SUBDIRS), .ToolchainK2Cc),
+        (join_cache_subdirs(flavor, base, CONE_PASSES_SUBDIRS), .ToolchainK2Cc),
+        (join_cache_subdirs(flavor, base, CONE_FAILURES_SUBDIRS), .ToolchainK2Cc),
         (std.path.join_in(flavor, tc, blood.drive_core.TOOLCHAIN_DERIVED_LEAF), .ToolchainDerived),
     ]
 }

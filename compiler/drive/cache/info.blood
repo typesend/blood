@@ -55,6 +55,7 @@ priv fn cache_part_name(rel: str) -> str {
         "k2-std" => "standard library"
         "v1/pkgs" => "packages"
         "v1/cones" => "shared test passes"
+        "v1/test-passes" | "v1/test-failures" => "what each test did before"
         "v1/run" => "scripts run with `blood run`"
         "toolchain" => "C toolchain"
         _ => "other"

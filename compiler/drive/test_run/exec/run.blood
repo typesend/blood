@@ -522,6 +522,7 @@ fn k2_prepare_choice_cohort(
     let remembered = k2_prepare_probe(mut disk, mut h, mut native_memo, env.hit.id, t, env.path, env.listing, mut c, bypass) ?? return true
     if cone_verdict_wanted(h, remembered) && cone_verdict_cohort_cone(env, mut cs, session_state, mut cohorts) is .Some(cone)
         && cone_verdict_recall(mut h, t, cone, bypass is .None, mut remembered, mut c) { return true }
+    cone_history_expect(mut disk, mut h, mut native_memo, env.hit.id, env.path, t, remembered)
     let cacheable = k2_choice_cacheable(c)
     if env.row.counted_group != 0u32 { return false }
     let (cut, step) = k2_resolve_direct_step(disk, h, remembered.cut, mut t)?
@@ -691,6 +692,7 @@ fn k2_prepare_choice(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Sess
     let remembered = k2_prepare_probe(mut disk, mut h, mut native_memo, hit.id, t, path, listing, mut c, bypass) ?? return
     if cone_verdict_wanted(h, remembered) && cone_verdict_single_cone(mut cs, product, hit.id) is .Some(cone)
         && cone_verdict_recall(mut h, t, cone, bypass is .None, mut remembered, mut c) { return }
+    cone_history_expect(mut disk, mut h, mut native_memo, hit.id, path, t, remembered)
     let cacheable = k2_choice_cacheable(c)
     let (cut, step) = k2_resolve_direct_step(disk, h, remembered.cut, mut t)?
     let scratch_c: Option<str> = .None
@@ -2831,6 +2833,7 @@ fn k2_run_selected_with(mut disk: blood.drive_core.Disk, owner: blood.store_v2.S
             k2_save_failed_witnesses(h, r.choices)
         }
         k2_verdict_settle_pending_native(disk, mut h, mut r)
+        cone_history_settle(owner, selection, mut h, mut r)
         if h.verdicts is .On(store) {
             match store.access {
                 .RevokeOnly { no_cache } => k2_verdict_revoke_failed_choices(store.dir, store.runs_dir, r.choices, h.extra_revoke_choices, no_cache)

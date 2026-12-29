@@ -595,6 +595,7 @@ priv fn k2_build_test_doc(r: K2Receipt, strip: bool) -> Option<blood.diag.HumanD
                     let (loc, cmp, extra_dn) = k2_parse_assert_detail(detail)
                     let notes: Vec<str> = []
                     k2_append_obs_notes(mut notes, o, verdict, extra_dn, stderr, true)
+                    if c.history is .Some(seen) { notes.push(seen.note.clone()) }
                     let end = if o.original.len() == 0u64 && o.stop is (blood.runner.TestStop.Failed | blood.runner.TestStop.Timeout | blood.runner.TestStop.Crash) {
                         let seeded = c.cases > 1u64 || r.source is (K2Input.Seeds | K2Input.Search) || c.tape || c.widths.len() > 0u64 || o.seed is Option.Some(_)
                         if seeded {
@@ -636,6 +637,7 @@ priv fn k2_build_test_doc(r: K2Receipt, strip: bool) -> Option<blood.diag.HumanD
             notes.push("refused ${rf.name}: ${rf.why}")
         }
     }
+    notes.append_move(cone_history_passes(r))
     for en in r.expect_notes { notes.push(en.clone()) }
     if r.omitted > 0u64 { notes.push("${r.omitted} omitted (use --all-reaching)") }
 

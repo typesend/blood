@@ -50,6 +50,8 @@ priv fn expected_auto_roots(sep: str, base: str, objs: Option<str>) -> Vec<HostC
     out.push(HostCacheRoot { path: "${base}${sep}v1${sep}tmp", allow_stale_tmp: true })
     out.push(HostCacheRoot { path: "${base}${sep}toolchain${sep}k2-cc", allow_toolchain_k2_cc: true })
     out.push(HostCacheRoot { path: "${base}${sep}v1${sep}cones", allow_toolchain_k2_cc: true })
+    out.push(HostCacheRoot { path: "${base}${sep}v1${sep}test-passes", allow_toolchain_k2_cc: true })
+    out.push(HostCacheRoot { path: "${base}${sep}v1${sep}test-failures", allow_toolchain_k2_cc: true })
     out.push(HostCacheRoot { path: "${base}${sep}toolchain${sep}derived", allow_toolchain_derived: true })
     out
 }
@@ -72,6 +74,8 @@ priv fn expected_host_roots(sep: str, base: str, objs: Option<str>, pkgs: Option
     out.push(HostCacheRoot { path: "${base}${sep}toolchain${sep}pgo", allow_toolchain_pgo: true })
     out.push(HostCacheRoot { path: "${base}${sep}toolchain${sep}k2-cc", allow_toolchain_k2_cc: true })
     out.push(HostCacheRoot { path: "${base}${sep}v1${sep}cones", allow_toolchain_k2_cc: true })
+    out.push(HostCacheRoot { path: "${base}${sep}v1${sep}test-passes", allow_toolchain_k2_cc: true })
+    out.push(HostCacheRoot { path: "${base}${sep}v1${sep}test-failures", allow_toolchain_k2_cc: true })
     out.push(HostCacheRoot { path: "${base}${sep}toolchain${sep}derived", allow_toolchain_derived: true })
     if pkgs is .Some(p) {
         out.push(HostCacheRoot { path: p.clone(), allow_pkgs: true })
@@ -899,11 +903,11 @@ test "cli cache prune: parsing, --frozen guard, XDG/HOME roots, BLOOD_RT_NOCACHE
         let res_ov_env = HostCacheEnv { home: "$raw_tmp/rh", obj_cache: "$raw_tmp_real/rx/blood/objs", xdg_cache_home: "$raw_tmp/rx" }
         let res_ov_ctx = hc_ctx_new(move res_ov_env)
         let res_ov = hc_resolve_roots_with_ctx(mut res_ov_ctx, .Auto)
-        assert res_ov.len() == 9u64 && res_ov[0u64].allow_objs
+        assert res_ov.len() == 11u64 && res_ov[0u64].allow_objs
         let res_merge_env = HostCacheEnv { home: "$raw_tmp/rh", obj_cache: "$raw_tmp_real/rx/blood/k2-std", xdg_cache_home: "$raw_tmp/rx" }
         let res_merge_ctx = hc_ctx_new(move res_merge_env)
         let res_merge = hc_resolve_roots_with_ctx(mut res_merge_ctx, .Explicit)
-        assert res_merge.len() == 15u64 && res_merge[0u64].allow_objs && res_merge[0u64].allow_k2_std
+        assert res_merge.len() == 17u64 && res_merge[0u64].allow_objs && res_merge[0u64].allow_k2_std
         let no_probe_env = HostCacheEnv { home: "/home/alice", obj_cache: "/tmp/unrelated" }
         let no_probe_ctx = hc_ctx_new(move no_probe_env)
         let _ = hc_resolve_roots_with_ctx(mut no_probe_ctx, .Auto)
@@ -982,9 +986,9 @@ test "host_cache: OS ancestor aliases, auto-prune match normalization, and path 
         xdg_cache_home: "/private/var/folders/xx/xdg",
         obj_cache: "/var/folders/xx/xdg/blood/objs",
     }
-    assert hc_roots_for_env_with_aliases(mac_ov_env, .Auto, none).len() == 6u64
+    assert hc_roots_for_env_with_aliases(mac_ov_env, .Auto, none).len() == 8u64
     let mac_ov_roots = hc_roots_for_env_with_aliases(mac_ov_env, .Auto, var_alias)
-    assert mac_ov_roots.len() == 9u64 && mac_ov_roots[0u64].allow_objs
+    assert mac_ov_roots.len() == 11u64 && mac_ov_roots[0u64].allow_objs
     assert mac_ov_roots[1u64].allow_obj_receipts && mac_ov_roots[2u64].allow_thinlto
     let tmp_alias = HcSystemAliases { tmp_private: true }
     let merge_k2_env = HostCacheEnv {
@@ -993,7 +997,7 @@ test "host_cache: OS ancestor aliases, auto-prune match normalization, and path 
         xdg_cache_home: "/tmp/x",
         obj_cache: "/private/tmp/x/blood/k2-std",
     }
-    assert hc_roots_for_env_with_aliases(merge_k2_env, .Explicit, none).len() == 16u64
+    assert hc_roots_for_env_with_aliases(merge_k2_env, .Explicit, none).len() == 18u64
     assert hc_roots_for_env_with_aliases(merge_k2_env, .Explicit, tmp_alias)
         == expected_objs_merged_k2_roots("/tmp/x/blood", merge_k2_env.obj_cache)
     let ext_alias_env = HostCacheEnv {
@@ -1002,7 +1006,7 @@ test "host_cache: OS ancestor aliases, auto-prune match normalization, and path 
         obj_cache: "/var/home/alice/other-objs",
     }
     let ext_alias_roots = hc_roots_for_env_with_aliases(ext_alias_env, .Auto, all)
-    assert ext_alias_roots.len() == 6u64 && ext_alias_roots[0u64].allow_k2_std
+    assert ext_alias_roots.len() == 8u64 && ext_alias_roots[0u64].allow_k2_std
 
     // hc_path_eq uses flavor (deterministic on every host); HostCacheEnv.case_insensitive models case-insensitive POSIX (macOS APFS).
     assert !hc_path_eq(std.path.PathFlavor.Posix, "/tmp/Cache", "/tmp/cache")
@@ -1315,8 +1319,8 @@ test "host_cache_pkg: entry allowlists, root resolution, Windows paths, and unsa
     let home_only = host_cache_roots_for_env(HostCacheEnv { home: "/home/alice" }, .Explicit)
     assert home_only == expected_host_roots("/", "/home/alice/.cache/blood", .Some("/home/alice/.cache/blood/objs"), .Some("/home/alice/.cache/blood/v1/pkgs"))
     let xdg_only = host_cache_roots_for_env(HostCacheEnv { home: "/home/alice", xdg_cache_home: "/custom/xdg" }, .Explicit)
-    assert xdg_only[14] == HostCacheRoot { path: "/custom/xdg/blood/v1/pkgs", allow_pkgs: true }
-    assert xdg_only[15] == HostCacheRoot { path: "/custom/xdg/blood/v1/pkgs/git", allow_pkg_git: true }
+    assert xdg_only[16] == HostCacheRoot { path: "/custom/xdg/blood/v1/pkgs", allow_pkgs: true }
+    assert xdg_only[17] == HostCacheRoot { path: "/custom/xdg/blood/v1/pkgs/git", allow_pkg_git: true }
 
     // Explicit BLOOD_PKG_CACHE: included under .Explicit, excluded under .Auto.
     let ov_env = HostCacheEnv { home: "/home/alice", xdg_cache_home: "/custom/xdg", pkg_cache: "/var/shared-pkgs/" }
@@ -1329,12 +1333,12 @@ test "host_cache_pkg: entry allowlists, root resolution, Windows paths, and unsa
     // pruning still includes them.
     let home_alias = HcSystemAliases { home_var: true }
     let alias_pkg = HostCacheEnv { home: "/home/alice", pkg_cache: "/var/home/alice/.cache/blood/v1/pkgs" }
-    assert hc_roots_for_env_with_aliases(alias_pkg, .Auto, HcSystemAliases {}).len() == 9u64
-    assert hc_roots_for_env_with_aliases(alias_pkg, .Auto, home_alias).len() == 9u64
+    assert hc_roots_for_env_with_aliases(alias_pkg, .Auto, HcSystemAliases {}).len() == 11u64
+    assert hc_roots_for_env_with_aliases(alias_pkg, .Auto, home_alias).len() == 11u64
     let alias_explicit = hc_roots_for_env_with_aliases(alias_pkg, .Explicit, home_alias)
-    assert alias_explicit.len() == 16u64
-    assert alias_explicit[14] == HostCacheRoot { path: "/var/home/alice/.cache/blood/v1/pkgs", allow_pkgs: true }
-    assert alias_explicit[15] == HostCacheRoot { path: "/var/home/alice/.cache/blood/v1/pkgs/git", allow_pkg_git: true }
+    assert alias_explicit.len() == 18u64
+    assert alias_explicit[16] == HostCacheRoot { path: "/var/home/alice/.cache/blood/v1/pkgs", allow_pkgs: true }
+    assert alias_explicit[17] == HostCacheRoot { path: "/var/home/alice/.cache/blood/v1/pkgs/git", allow_pkg_git: true }
     assert !hc_dir_under_any_default("/var/home/alice/.cache/blood/v1/pkgs/git", HostCacheEnv { home: "/home/alice" }, home_alias)
     assert !hc_dir_under_any_default("/var/home/alice/.cache/blood/custom", HostCacheEnv { home: "/home/alice" }, home_alias)
 
@@ -1386,10 +1390,10 @@ test "host_cache_pkg: entry allowlists, root resolution, Windows paths, and unsa
     assert blood.host.strip_cache_base(.Windows, "C:\\work\\cache\\") is .Some("C:\\work\\cache")
     assert blood.host.strip_cache_base(.Windows, "C:\\") is .Some("C:\\")
     let posix_bs = host_cache_roots_for_env(HostCacheEnv { home: "/home/alice", pkg_cache: "/var/pkgs\\" }, .Explicit)
-    assert posix_bs[14u64] == HostCacheRoot { path: "/var/pkgs\\", allow_pkgs: true }
-    assert posix_bs[15u64] == HostCacheRoot { path: "/var/pkgs\\/git", allow_pkg_git: true }
+    assert posix_bs[16u64] == HostCacheRoot { path: "/var/pkgs\\", allow_pkgs: true }
+    assert posix_bs[17u64] == HostCacheRoot { path: "/var/pkgs\\/git", allow_pkg_git: true }
     let posix_tmp_bs = host_cache_roots_for_env(HostCacheEnv { home: "/home/alice", pkg_cache: "/tmp\\" }, .Explicit)
-    assert posix_tmp_bs[14u64] == HostCacheRoot { path: "/tmp\\", allow_pkgs: true }
+    assert posix_tmp_bs[16u64] == HostCacheRoot { path: "/tmp\\", allow_pkgs: true }
     let win_space_env = HostCacheEnv { flavor: std.path.PathFlavor.Windows, local_app_data: "C:\\Users\\alice\\AppData\\Local" }
     for bad_win in ["C:\\", "C:\\work\\cache \\", "C:\\work\\cache /", "C:\\work\\cache\\ "] {
         let rejected = try {
@@ -1403,18 +1407,18 @@ test "host_cache_pkg: entry allowlists, root resolution, Windows paths, and unsa
 
     // Windows USERPROFILE fallback and explicit BLOOD_PKG_CACHE override.
     let win_up = host_cache_roots_for_env(HostCacheEnv { flavor: .Windows, user_profile: "C:\\Users\\alice" }, .Explicit)
-    assert win_up.len() == 16u64
-    assert win_up[14] == HostCacheRoot { path: "C:\\Users\\alice\\.cache\\blood\\v1\\pkgs", allow_pkgs: true }
-    assert win_up[15] == HostCacheRoot { path: "C:\\Users\\alice\\.cache\\blood\\v1\\pkgs\\git", allow_pkg_git: true }
+    assert win_up.len() == 18u64
+    assert win_up[16] == HostCacheRoot { path: "C:\\Users\\alice\\.cache\\blood\\v1\\pkgs", allow_pkgs: true }
+    assert win_up[17] == HostCacheRoot { path: "C:\\Users\\alice\\.cache\\blood\\v1\\pkgs\\git", allow_pkg_git: true }
     let win_ov = host_cache_roots_for_env(HostCacheEnv { flavor: .Windows, local_app_data: "C:\\Users\\alice\\AppData\\Local", pkg_cache: "D:\\blood-pkgs\\" }, .Explicit)
-    assert win_ov[14u64] == HostCacheRoot { path: "D:\\blood-pkgs", allow_pkgs: true }
-    assert win_ov[15u64] == HostCacheRoot { path: "D:\\blood-pkgs\\git", allow_pkg_git: true }
+    assert win_ov[16u64] == HostCacheRoot { path: "D:\\blood-pkgs", allow_pkgs: true }
+    assert win_ov[17u64] == HostCacheRoot { path: "D:\\blood-pkgs\\git", allow_pkg_git: true }
 
     // Default cache bases (XDG_CACHE_HOME, HOME, LOCALAPPDATA, USERPROFILE) keep POSIX `\`
     // literal, strip only flavor-matching trailing separators, and skip whitespace-padded bases
     // without redirecting to a sibling directory or falling through to a lower-precedence var.
     let xdg_slash = host_cache_roots_for_env(HostCacheEnv { home: "/home/alice", xdg_cache_home: "/work/cache/" }, .Explicit)
-    assert xdg_slash[14] == HostCacheRoot { path: "/work/cache/blood/v1/pkgs", allow_pkgs: true }
+    assert xdg_slash[16] == HostCacheRoot { path: "/work/cache/blood/v1/pkgs", allow_pkgs: true }
     let xdg_bs_env = HostCacheEnv { home: "/home/alice", xdg_cache_home: "/work/cache\\" }
     let xdg_bs = host_cache_roots_for_env(xdg_bs_env, .Explicit)
     assert xdg_bs == expected_host_roots("/", "/work/cache\\/blood", .Some("/work/cache\\/blood/objs"), .Some("/work/cache\\/blood/v1/pkgs"))
@@ -1422,7 +1426,7 @@ test "host_cache_pkg: entry allowlists, root resolution, Windows paths, and unsa
     assert hc_dir_under_any_default("/work/cache\\/blood/objs", xdg_bs_env, HcSystemAliases {})
     assert !hc_dir_under_any_default("/work/cache\\/blood/v1/pkgs", xdg_bs_env, HcSystemAliases {})
     let xdg_bs_sl = host_cache_roots_for_env(HostCacheEnv { home: "/home/alice", xdg_cache_home: "/work/cache\\/" }, .Explicit)
-    assert xdg_bs_sl[14] == HostCacheRoot { path: "/work/cache\\/blood/v1/pkgs", allow_pkgs: true }
+    assert xdg_bs_sl[16] == HostCacheRoot { path: "/work/cache\\/blood/v1/pkgs", allow_pkgs: true }
     for bad_xdg in ["/work/cache ", "/work/cache /", "/work/cache\t/"] {
         let env_bad = HostCacheEnv { home: "/home/alice", xdg_cache_home: bad_xdg.clone() }
         assert host_cache_roots_for_env(env_bad, .Explicit).len() == 0
@@ -1435,7 +1439,7 @@ test "host_cache_pkg: entry allowlists, root resolution, Windows paths, and unsa
     assert lead_xdg == home_only
     let home_bs = host_cache_roots_for_env(HostCacheEnv { home: "/home/alice\\" }, .Explicit)
     assert home_bs[6u64] == HostCacheRoot { path: "/home/alice\\/.cache/blood/k2-std", allow_k2_std: true }
-    assert home_bs[14] == HostCacheRoot { path: "/home/alice\\/.cache/blood/v1/pkgs", allow_pkgs: true }
+    assert home_bs[16] == HostCacheRoot { path: "/home/alice\\/.cache/blood/v1/pkgs", allow_pkgs: true }
     assert hc_xdg_base_dir_for(HostCacheEnv { home: "/home/alice " }) is Option.None
     assert hc_xdg_base_dir_for(HostCacheEnv { home: "/home/alice /" }) is Option.None
     assert hc_xdg_base_dir_for(HostCacheEnv { home: " /home/alice" }) is Option.None
@@ -3533,7 +3537,7 @@ test "host_cache_thinlto: entry allowlist, classify gating, and forbidden parent
 
     for bad_obj in ["/", "/tmp", "/var/.."] {
         let roots = host_cache_roots_for_env(HostCacheEnv { home: "/home/alice", obj_cache: bad_obj.clone() }, .Explicit)
-        assert roots.len() == 10u64
+        assert roots.len() == 12u64
         for r in roots.view_of() {
             assert !r.allow_objs && !r.allow_obj_receipts && !r.allow_thinlto
                 && !r.allow_dev_provider && !r.allow_dev_provider_objs && !r.allow_dev_x64_provider
@@ -4339,7 +4343,7 @@ test "cache prune: rebuildable root grammars, low-water math, and default/anchor
     // Auto-prune containment covers .Auto-eligible default roots only (not explicit-only ones).
     let env = HostCacheEnv { home: "/home/alice" }
     let none = HcSystemAliases {}
-    for rel in ["v1/bin-id", "v1/tmp", "toolchain/k2-cc", "toolchain/derived", "v1/cones"] {
+    for rel in ["v1/bin-id", "v1/tmp", "toolchain/k2-cc", "toolchain/derived", "v1/cones", "v1/test-passes", "v1/test-failures"] {
         assert hc_dir_under_any_default("/home/alice/.cache/blood/$rel", env, none)
     }
     for rel in ["v1/run", "toolchain/pgo", "v1/locks", "v1/pkgs"] {
@@ -4420,7 +4424,7 @@ test "cache prune: atime/mtime LRU, 85% hysteresis, stale tmp sweep, and explici
         let dx = "$objs/dev-x64/provider"
         let run_dir = "$base/v1/run"
         for d in ["$dp/$HC_HEX_1", "$dp/$HC_HEX_2", dpo.clone(), dx.clone(), "$run_dir/$HC_HEX_1",
-                  "$base/v1/bin-id", "$base/v1/locks", "$base/v1/cones", "$base/toolchain/pgo", "$base/toolchain/k2-cc", "$base/toolchain/derived"] {
+                  "$base/v1/bin-id", "$base/v1/locks", "$base/v1/cones", "$base/v1/test-passes", "$base/v1/test-failures", "$base/toolchain/pgo", "$base/toolchain/k2-cc", "$base/toolchain/derived"] {
             std.sys.Fs.make_dir_all(d)?
         }
         hc_test_write_sized("$dp/$HC_HEX_1/libblood_rt_dev.dylib", 10u64, 1u8)?
@@ -4434,6 +4438,8 @@ test "cache prune: atime/mtime LRU, 85% hysteresis, stale tmp sweep, and explici
         hc_test_write_sized("$base/toolchain/pgo/${HC_HEX_1}.profdata", 10u64, 8u8)?
         hc_test_write_sized("$base/toolchain/k2-cc/${HC_HEX_1}", 10u64, 9u8)?
         hc_test_write_sized("$base/v1/cones/${HC_HEX_1}", 10u64, 9u8)?
+        hc_test_write_sized("$base/v1/test-passes/${HC_HEX_1}", 10u64, 9u8)?
+        hc_test_write_sized("$base/v1/test-failures/${HC_HEX_1}", 10u64, 9u8)?
         hc_test_write_sized("$base/toolchain/derived/clang.blake3", 10u64, 10u8)?
         hc_test_write_sized("$base/toolchain/derived/user.cache", 10u64, 11u8)?
         hc_test_write_sized("$base/plan.key", 32u64, 12u8)?
@@ -4465,6 +4471,8 @@ test "cache prune: atime/mtime LRU, 85% hysteresis, stale tmp sweep, and explici
         assert !(std.sys.Fs.exists("$base/v1/bin-id/${HC_HEX_1}.cache") ?? true)
         assert !(std.sys.Fs.exists("$base/toolchain/k2-cc/${HC_HEX_1}") ?? true)
         assert !(std.sys.Fs.exists("$base/v1/cones/${HC_HEX_1}") ?? true)
+        assert !(std.sys.Fs.exists("$base/v1/test-passes/${HC_HEX_1}") ?? true)
+        assert !(std.sys.Fs.exists("$base/v1/test-failures/${HC_HEX_1}") ?? true)
         assert !(std.sys.Fs.exists("$base/toolchain/derived/clang.blake3") ?? true)
 
         // .Explicit prunes unlocked path-reused and project-store roots while honoring locks.
