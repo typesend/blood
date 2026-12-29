@@ -109,6 +109,15 @@ test "an edit anywhere in a cycle moves every member and every caller" {
     for i in 0..before.len() { assert before[i] != after[i] }
 }
 
+test "what needs a runtime is found through calls and cycles, and nothing else is" {
+    // 0 -> 1 -> 2 -> 1, and 3 -> 4. Only 2 needs it itself.
+    let g = wired([0, 1, 2, 3, 4], [[1], [2], [1], [4], []])
+    g.needs = [0, 0, 5, 0, 2]
+    assert needing(g, 4) == [true, true, true, false, false]
+    assert needing(g, 2) == [false, false, false, true, true]
+    assert needing(g, 8) == [false, false, false, false, false]
+}
+
 priv fn two_fields(x: str, y: str, tx: u32, ty: u32) -> Vec<u8> {
     let out: Vec<u8> = []
     put_layout(mut out, .Struct {

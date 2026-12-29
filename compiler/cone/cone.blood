@@ -28,19 +28,24 @@ pub struct Gap { pub reason: str }
 
 /// What each digest is of. Distinct tags keep a leaf, a cycle and a program from ever colliding.
 @derive(Copy)
-priv enum Part { Unit, Const, Layout, Tree, Seed, Refine, Cycle, Member, Runtime, Root, Body, TapeRuntime, Own, Definition, Defn }
+priv enum Part { Unit, Const, Layout, Tree, Seed, Refine, Cycle, Member, Runtime, Root, Body, TapeRuntime, Own, Definition, Defn, ForkRuntime }
 
 priv fn Part.tag(p: Part) -> u8 {
     match p {
         .Unit => 1, .Const => 2, .Layout => 3, .Tree => 4, .Seed => 5,
         .Refine => 6, .Cycle => 7, .Member => 8, .Runtime => 9, .Root => 10, .Body => 11, .TapeRuntime => 12,
-        .Own => 13, .Definition => 14, .Defn => 15,
+        .Own => 13, .Definition => 14, .Defn => 15, .ForkRuntime => 16,
     }
 }
 
+/// What reading one body tells: its hash, the runtime it needs that not every program links (bits
+/// of `blood.link.rt_conditional_mask`), and those of its references that only code for another
+/// platform calls ([[dead_calls]]).
+priv struct Body { priv hash: blood.Hash, priv needs: u64, priv dead: Vec<u32> }
+
 /// Bodies already read, by the exact bytes they were read from. Programs closed in one session
 /// share most of their code, so one memo across them saves reading the runtime again for each.
-pub struct Memo { priv bodies: Map<blood.Hash, blood.Hash> }
+pub struct Memo { priv bodies: Map<blood.Hash, Body>, priv target: str = "" }
 
 pub fn Memo.new() -> Memo { Memo { bodies: Map.new() } }
 
@@ -52,6 +57,11 @@ pub struct Cones {
     /// The runtime only a property test links. Kept apart so a test hashed beside one keeps the
     /// cone it has alone.
     priv tape_runtime: blood.Hash
+    /// The runtime only a program that forks a task links, kept apart for the same reason. `None`
+    /// when this one links none.
+    priv fork_runtime: Option<blood.Hash>
+    /// For each node of `graph`, whether it is or reaches code that forks a task.
+    priv forks: Vec<bool>
     /// What the cones were solved from, kept so [[Cones.function]] need not solve it again.
     priv graph: Graph
     priv done: Vec<Option<blood.Hash>>
@@ -65,6 +75,8 @@ priv struct Graph {
     priv place: Vec<u64> = []
     priv node_at: Map<u64, u64> = Map.new()
     priv local: Vec<blood.Hash> = []
+    /// The conditional runtime each node's own code needs (`Body.needs`).
+    priv needs: Vec<u64> = []
     priv at: Vec<u64> = [0]
     priv mid: Vec<u64> = []
     priv to: Vec<u64> = []
@@ -160,9 +172,11 @@ priv fn Graph.refer_layout(mut g: Graph, ix: Index, id: blood.link.LayoutId) fai
     g.refer(ix.layouts.lookup(id) ?? fail Gap { reason: "a layout the code names is missing" })
 }
 
-/// Close the node being read: `out` is its own bytes, `loose` the places its call-graph row adds.
-priv fn Graph.finish_node(mut g: Graph, out: Vec<u8>, loose: Vec<u64>) {
+/// Close the node being read: `out` is its own bytes, `needs` its `Body.needs`, `loose` the places
+/// its call-graph row adds.
+priv fn Graph.finish_node(mut g: Graph, out: Vec<u8>, needs: u64, loose: Vec<u64>) {
     g.local.push(seal(out))
+    g.needs.push(needs)
     g.mid.push(g.to.len())
     let first = g.at[g.at.len() - 1]
     let last = g.to.len()
@@ -220,15 +234,61 @@ priv fn lost_ref(prog: blood.query.ClosedBundle, lu: blood.link.LinkUnit, r: u64
     Gap { reason: "$from reaches $how ($kind ${h.hex()}) the program does not hold" }
 }
 
+/// The references of `f` that are called only where the code runs on another platform and never on
+/// `on`, as in the Windows branch of a function built for Linux. Closing a program replaces such a
+/// callee with a stub, unless something else in the program calls it for real. So what the
+/// program holds of it says nothing about `f`, and `f` itself has to say that it never runs.
+///
+/// A block that runs on no platform does not count: source uses one to keep a function in the
+/// program that only C calls, and then what it names does run.
+priv fn dead_calls(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, on: compiler.LlvmTarget) -> Vec<u32> {
+    let .Some(here) = compiler.target_live_blocks(f, types, on) else { return [] }
+    if here.len() != f.blocks.len() || !here.contains(false) { return [] }
+    let somewhere = Vec.filled<bool>(f.blocks.len(), false)
+    let asked: Vec<u8> = []
+    for profile in compiler.TARGET_PROFILES {
+        let os = profile.os_tag()
+        if asked.contains(os) { continue }
+        asked.push(os)
+        let live = compiler.target_live_blocks(f, types, profile.target)
+        for b in 0..f.blocks.len() {
+            let runs = match live { .Some(rows) => b < rows.len() && rows[b], .None => true }
+            if runs { somewhere[b] = true }
+        }
+    }
+    let dead: Map<u32, bool> = Map.new()
+    let operands: Vec<compiler.OpOperand> = []
+    for b in 0..f.blocks.len() {
+        let foreign = !here[b] && somewhere[b]
+        for inst in f.blocks[b].insts {
+            compiler.bir_op_operands(inst.op, mut operands)
+            for operand in operands {
+                match operand {
+                    .Callee { id } => { let so_far = dead.lookup(id) ?? true; dead.insert(id, so_far && foreign) }
+                    .Quote { id } | .Layout { id } | .Const { id } => dead.insert(id, false)
+                    .Type { .. } => ()
+                }
+            }
+        }
+    }
+    let out: Vec<u32> = []
+    for id in dead.keys_view() { if dead.lookup(id) == .Some(true) { out.push(id) } }
+    // cache-key: order-independent: a set, only ever asked what it holds
+    out.sort()
+    out
+}
+
 /// `lu`'s body without what only a debugger reads. An instruction's `origin` numbers the source
 /// expression it came from, so a crash can name its line; struct literals are numbered in the
 /// alphabetical order of their fields, so leaving it in would let a field's name move the cone.
-priv fn body_of(lu: blood.link.LinkUnit) -> blood.Hash fails { Gap } {
+priv fn body_of(lu: blood.link.LinkUnit, on: compiler.LlvmTarget) -> Body fails { Gap } {
     let at: u64 = 0
     let body = try {
         compiler.unpack_function_checked(lu.unit.body.view_of(), mut at, blood.link.probe_refs(lu.unit), lu.unit.types, true)?
     } catch { std.Malformed => fail Gap { reason: "a function's code is malformed" } }
     if at != lu.unit.body.len() { fail Gap { reason: "a function's code is malformed" } }
+    let needs = blood.link.rt_fn_conditional_bits(body.function)
+    let dead = dead_calls(body.function, lu.unit.types, on)
     for i in 0..body.function.slots.len() {
         body.function.slots[i].name = ""
         body.function.slots[i].pres_local = .None
@@ -247,7 +307,7 @@ priv fn body_of(lu: blood.link.LinkUnit) -> blood.Hash fails { Gap } {
     }
     let out = start(.Body)
     bind.Pack.pack(body, mut out.items)
-    seal(out)
+    Body { hash: seal(out), needs, dead }
 }
 
 /// What a unit's body is remembered under: the digest closing the program already made of it,
@@ -258,46 +318,46 @@ priv fn body_key(cu: blood.query.FinalUnit) -> blood.Hash {
 
 priv const BODY_CHUNK: u64 = 32
 
-priv fn try_body(lu: blood.link.LinkUnit) -> Option<blood.Hash> {
-    try { .Some(body_of(lu)?) } catch { Gap { .. } => .None }
+priv fn try_body(lu: blood.link.LinkUnit, on: compiler.LlvmTarget) -> Option<Body> {
+    try { .Some(body_of(lu, on)?) } catch { Gap { .. } => .None }
 }
 
 /// Read the bodies `memo` lacks on every core, before the walk asks for them one at a time. Each
 /// is read from its own unit alone, so the number of cores changes only the time. A body that
 /// can't be read is left out, for `read_unit` to refuse if the roots reach it.
-priv fn read_bodies(prog: blood.query.ClosedBundle, mut memo: Memo) {
+priv fn read_bodies(prog: blood.query.ClosedBundle, on: compiler.LlvmTarget, mut memo: Memo) {
     let wanted: Vec<(blood.Hash, u64)> = []
     for i in 0..prog.units.len() {
         let key = body_key(prog.units[i])
-        if memo.bodies.lookup(key) is .None { wanted.push((key, i)) }
+        if !memo.bodies.contains(key) { wanted.push((key, i)) }
     }
     if wanted.len() <= BODY_CHUNK { return }
     let starts: Vec<u64> = [c * BODY_CHUNK for c in 0..(wanted.len() + BODY_CHUNK - 1) / BODY_CHUNK]
-    let read: Vec<Vec<Option<blood.Hash>>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-        std.tasks.par_map(starts.view_of(), |lo: u64| -> Vec<Option<blood.Hash>> {
-            [try_body(prog.units[wanted[k].1].unit) for k in lo..std.num.min<u64>(lo + BODY_CHUNK, wanted.len())]
+    let read: Vec<Vec<Option<Body>>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(starts.view_of(), |lo: u64| -> Vec<Option<Body>> {
+            [try_body(prog.units[wanted[k].1].unit, on) for k in lo..std.num.min<u64>(lo + BODY_CHUNK, wanted.len())]
         })
     }
     let k: u64 = 0
-    for part in read {
-        for body in part {
+    for part in move read {
+        for body in move part {
             if body is .Some(b) { memo.bodies.insert(wanted[k].0, b) }
             k += 1
         }
     }
 }
 
-priv fn Graph.read_unit(mut g: Graph, prog: blood.query.ClosedBundle, ix: Index, mut memo: Memo, i: u64) fails { Gap } {
+priv fn Graph.read_unit(mut g: Graph, prog: blood.query.ClosedBundle, ix: Index, on: compiler.LlvmTarget, mut memo: Memo, i: u64) fails { Gap } {
     let lu = prog.units[i].unit
+    // Its real code is not here. Only code that never runs may name it, and that is not followed.
+    if lu.stub_marks is .Some { fail Gap { reason: "a function calls one that this platform leaves out" } }
     if lu.refs.len() != lu.unit.refs.len() { fail Gap { reason: "a unit's references are malformed" } }
     let out = start(.Unit)
     bind.Pack.pack(lu.unit.forwarded_caps, mut out.items)
     let key = body_key(prog.units[i])
-    let body = match memo.bodies.lookup(key) {
-        .Some(known) => known
-        .None => { let read = body_of(lu)?; memo.bodies.insert(key, read); read }
-    }
-    put_hash(mut out, body)
+    if !memo.bodies.contains(key) { memo.bodies.insert(key, body_of(lu, on)?) }
+    let body = memo.bodies.get_view(key) ?? fail Gap { reason: "a function's code was not read" }
+    put_hash(mut out, body.hash)
     bind.Pack.pack(lu.unit.strings, mut out.items)
     bind.Pack.pack(lu.unit.types, mut out.items)
     for r in 0..lu.refs.len() {
@@ -315,12 +375,14 @@ priv fn Graph.read_unit(mut g: Graph, prog: blood.query.ClosedBundle, ix: Index,
         if lu.unit.refs[r] is .ResultOf { owner } {
             let of = (lu.refs.get_cloned(owner.to_u64()) ?? .None) ?? h
             out.push(3)
+            if body.dead.contains(owner) { out.push(2); continue }
             if of.eq(lu.id) { out.push(0); continue }
             out.push(1)
             g.refer(prog.unit_by_hash.lookup(of) ?? fail lost_ref(prog, lu, r, h))
             continue
         }
         let place = place_of(prog, ix, h) ?? fail lost_ref(prog, lu, r, h)
+        if place < ix.units && body.dead.contains(r.to_u32()) { out.push(5); continue }
         out.push(4)
         g.refer(place)
     }
@@ -328,7 +390,7 @@ priv fn Graph.read_unit(mut g: Graph, prog: blood.query.ClosedBundle, ix: Index,
         .Some(k) => [p for p in row_places(prog.graph_nodes[k].summary, ix)? if p != i]
         .None => []
     }
-    g.finish_node(out, loose)
+    g.finish_node(out, body.needs, loose)
 }
 
 priv fn Graph.read_const(mut g: Graph, c: blood.query.FinalConst, ix: Index) fails { Gap } {
@@ -342,7 +404,7 @@ priv fn Graph.read_const(mut g: Graph, c: blood.query.FinalConst, ix: Index) fai
     bind.Pack.pack(c.slice.baked_bufs, mut out.items)
     bind.Pack.pack(c.slice.backing, mut out.items)
     for id in c.slice.defs { g.refer_layout(ix, id)? }
-    g.finish_node(out, [])
+    g.finish_node(out, 0, [])
 }
 
 priv fn Graph.read_layout(mut g: Graph, layout: blood.link.NominalLayout, ix: Index) fails { Gap } {
@@ -356,11 +418,11 @@ priv fn Graph.read_layout(mut g: Graph, layout: blood.link.NominalLayout, ix: In
             for d in defs { g.refer_layout(ix, d)? }
         }
     }
-    g.finish_node(out, [])
+    g.finish_node(out, 0, [])
 }
 
 /// The graph `roots` (unit indexes) reach.
-priv fn graph_of(prog: blood.query.ClosedBundle, roots: Vec<u64>, mut memo: Memo) -> Graph fails { Gap } {
+priv fn graph_of(prog: blood.query.ClosedBundle, roots: Vec<u64>, on: compiler.LlvmTarget, mut memo: Memo) -> Graph fails { Gap } {
     let ix = index_of(prog)?
     let g = Graph {}
     for r in roots { let _ = g.node(r) }
@@ -368,7 +430,7 @@ priv fn graph_of(prog: blood.query.ClosedBundle, roots: Vec<u64>, mut memo: Memo
     loop (n: u64 = 0) {
         if n == g.place.len() { break () }
         let place = g.place[n]
-        if place < ix.units { g.read_unit(prog, ix, mut memo, place)? }
+        if place < ix.units { g.read_unit(prog, ix, on, mut memo, place)? }
         else if place < consts_end { g.read_const(prog.consts[place - ix.units], ix)? }
         else {
             let id = ix.layout_ids[place - consts_end]
@@ -377,6 +439,20 @@ priv fn graph_of(prog: blood.query.ClosedBundle, roots: Vec<u64>, mut memo: Memo
         continue(n + 1)
     }
     g
+}
+
+/// For each node, whether it needs or reaches one that needs a runtime `mask` names.
+priv fn needing(g: Graph, mask: u64) -> Vec<bool> {
+    let out: Vec<bool> = [n < g.needs.len() && (g.needs[n] & mask) != 0 for n in 0..g.local.len()]
+    let sccs = compiler.csr_sccs(g.at.view_of(), g.to.view_of())
+    for c in 0..sccs.at.len() - 1 {
+        let members = sccs.members[sccs.at[c]..sccs.at[c + 1]]
+        let any = for n in members {
+            if out[n] || (for to in g.to[g.at[n]..g.at[n + 1]] { if out[to] { break true } } else { false }) { break true }
+        } else { false }
+        if any { for n in members { out[n] = true } }
+    }
+    out
 }
 
 priv fn sort_hashes(mut xs: Vec<blood.Hash>) {
@@ -491,8 +567,11 @@ pub fn cones_of(prog: blood.query.ClosedBundle, roots: Vec<u64>, mut memo: Memo)
     }
     for r in prog.runtime { all.push(r.unit_index) }
     for r in all { if r >= prog.units.len() { fail Gap { reason: "a root is not in the program" } } }
-    read_bodies(prog, mut memo)
-    let g = graph_of(prog, all, mut memo)?
+    let on = compiler.target_from_triple(prog.target) ?? fail Gap { reason: "the target `${prog.target}` is unknown" }
+    // What only another platform calls is part of what is remembered of a body.
+    if memo.target != prog.target { memo.bodies.clear(); memo.target = prog.target.clone() }
+    read_bodies(prog, on, mut memo)
+    let g = graph_of(prog, all, on, mut memo)?
     let done = solve(g)
     let by_unit = Map.with_capacity<u64, blood.Hash>(g.place.len())
     for n in 0..g.place.len() { if g.place[n] < prog.units.len() && done[n] is .Some(h) { by_unit.insert(g.place[n], h) } }
@@ -501,13 +580,31 @@ pub fn cones_of(prog: blood.query.ClosedBundle, roots: Vec<u64>, mut memo: Memo)
     order.sort_by({ a, b => prog.runtime[a].name.cmp(prog.runtime[b].name) })
     let every = start(.Runtime)
     let taped = start(.TapeRuntime)
+    let forked = start(.ForkRuntime)
+    let links_fork = false
+    let task_box = blood.link.rt_need_bit(.TaskBox)
+    let forks = needing(g, task_box)
+    if needing(g, blood.link.rt_conditional_mask() & ~task_box).contains(true) { fail Gap { reason: "it needs runtime that joins only some programs, of a kind this version does not know" } }
     for i in order {
         let r = prog.runtime[i]
         let cone = by_unit.lookup(r.unit_index) ?? fail Gap { reason: "runtime `${r.name}` is missing" }
-        if blood.link.rt_is_prop_helper(r.name) { bind.Pack.pack(r.name, mut taped.items); put_hash(mut taped, cone) }
-        else { bind.Pack.pack(r.name, mut every.items); put_hash(mut every, cone) }
+        if blood.link.rt_is_prop_helper(r.name) { bind.Pack.pack(r.name, mut taped.items); put_hash(mut taped, cone); continue }
+        if blood.link.rt_is_task_box_helper(r.name) { links_fork = true; bind.Pack.pack(r.name, mut forked.items); put_hash(mut forked, cone); continue }
+        if blood.link.rt_need_of(r.name) is .Some(need) && blood.link.rt_is_conditional_need(need) { fail Gap { reason: "runtime `${r.name}` joins only some programs, for a reason this version does not know" } }
+        bind.Pack.pack(r.name, mut every.items)
+        put_hash(mut every, cone)
     }
-    Cones { by_unit: move by_unit, runtime: seal(every), tape_runtime: seal(taped), graph: move g, done: move done }
+    let fork_runtime: Option<blood.Hash> = if links_fork { .Some(seal(forked)) } else { .None }
+    Cones { by_unit: move by_unit, runtime: seal(every), tape_runtime: seal(taped), fork_runtime, forks: move forks, graph: move g, done: move done }
+}
+
+/// Whether running unit `i` can fork a task: from its own code, from the runtime every program has,
+/// or from a function C calls back.
+priv fn Cones.may_fork(c: Cones, prog: blood.query.ClosedBundle, i: u64) -> bool {
+    let from: Vec<u64> = [i]
+    for id in prog.native_roots { if prog.unit_by_id.lookup(id) is .Some(unit) { from.push(unit) } }
+    for r in prog.runtime { if !blood.link.rt_is_task_box_helper(r.name) && !blood.link.rt_is_prop_helper(r.name) { from.push(r.unit_index) } }
+    for unit in from { if c.graph.node_at.lookup(unit) is .Some(n) && c.forks[n] { break true } } else { false }
 }
 
 /// Whether unit `i` is a test that draws its inputs from a tape.
@@ -537,6 +634,10 @@ priv fn sealed_root(c: Cones, prog: blood.query.ClosedBundle, i: u64, code: bloo
     put_hash(mut out, code)
     put_hash(mut out, c.runtime)
     if takes_tape(prog, i) { out.push(1); put_hash(mut out, c.tape_runtime) } else { out.push(0) }
+    if c.may_fork(prog, i) {
+        out.push(1)
+        put_hash(mut out, c.fork_runtime ?? fail Gap { reason: "the runtime a task is forked with is missing" })
+    } else { out.push(0) }
     match native {
         .None => out.push(0)
         .Some(h) => { out.push(1); put_hash(mut out, h) }
