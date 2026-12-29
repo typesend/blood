@@ -476,6 +476,55 @@ test "a derived function that lists services is unchanged after a used store's h
     }
 }
 
+priv fn cmp_test(root: str, cwd: str, db: str) -> K2Receipt needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
+    blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault, HostRefusal
+} {
+    let disk = blood.drive_core.system_disk()
+    let req = TestRequest { targets: ["app"] }
+    let inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Test { req: req.clone() } }
+    let lib = QueryStd {}
+    let prof = blood.drive_core.RunProfile.off()
+    let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 977, b: 2, c: 1, d: 1 }, "")?
+    k2_test_checkout(mut disk, inv, req, root, cwd, mut lib, id, mut prof)?
+}
+
+/// `add` differs between the checkouts, and so do the cones, so no pass crosses from one to the other.
+test "another checkout's store shares no pass for this one" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let old = blood.drive_core.env_text("BLOOD_SHARED_VERDICTS")
+        defer { blood.drive_core.host_setenv("BLOOD_SHARED_VERDICTS", old) }
+        let dir = std.os.temp_dir(sse_tmp(), "cone-foreign-test")?
+        defer { std.os.remove_all(dir) ?? () }
+        blood.drive_core.host_setenv("BLOOD_SHARED_VERDICTS", "$dir/shared")
+        // `2 - add(1)` underflows, and so fails, only where `add` adds two.
+        for name in ["good", "bad", "copy"] {
+            let step: u64 = if name == "bad" { 2 } else { 1 }
+            b2b_put("$dir/$name", "package.blood", "Package { name: \"app\" }\n")
+            b2b_put("$dir/$name", "lib.blood", "namespace app\npub fn add(a: u64) -> u64 { a + $step }\ntest \"adds one\" { let _ = 2u64 - add(1) }\n")
+        }
+        let good = "$dir/good"
+        let bad = "$dir/bad"
+        let db = "$dir/store"
+        let first = cmp_test(good, good, db)?
+        assert first.ok && first.executed == 1
+        // The pass is shared: a copy of the checkout takes it without running.
+        let copy = cmp_test("$dir/copy", "$dir/copy", "$dir/copy-store")?
+        assert copy.ok && copy.cached == 1 && copy.executed == 0
+
+        let disk = blood.drive_core.system_disk()
+        k2_remember_root(mut disk, db, "main", good)
+        let cmd: Command = .Test { req: TestRequest { targets: ["app"] } }
+        // Blood refuses to run `bad` with a store that records `good`, so no pass or failure of one
+        // can be filed under the other.
+        let refused = try { let _ = query_v2_resolve_root_from(mut disk, cmd, db, "main", true, "BLOOD_DB", bad)?; false } catch { CheckoutRootMismatch { .. } => true }
+        assert refused
+
+        let own = cmp_test(bad, bad, "$dir/bad-store")?
+        assert !own.ok && own.executed == 1 && own.cached == 0
+    }
+}
+
 test "drive cli: hash --compare takes a ref, and its reports are not failures" {
     let parsed = parse_args(["hash", "--compare", "HEAD~1", "app"], DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Tty)?
     assert parsed.cmd is Command.Hash { req } && req.compare == .Some("HEAD~1")

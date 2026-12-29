@@ -1,6 +1,6 @@
 # The cones fork
 
-A fork of [Blood](https://github.com/anomalyco/blood) where code is identified by what it does, based on v0.0.25.
+A fork of [Blood](https://github.com/anomalyco/blood) where code is identified by what it does, based on v0.0.26.
 
 - `blood hash NAME|FILE|DIR|PKG...` prints a hash of what code does. Names never enter it. `run1:` covers a function's final code, everything it runs, the runtime and linked C. `code1:` leaves out the last two. `def1:` covers what was written and everything it names, and needs no compiling (`--defs`).
 - `blood hash --compare REF TARGET...` lists what really changed between a git ref and the working tree, and tells a function's own edit from one further down.

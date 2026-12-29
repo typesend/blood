@@ -8,6 +8,8 @@
 /// function does not depend on what else was asked for. Read-only: it never moves the store's head.
 ///
 /// `--compare REF` hashes a git commit the same way and reports what differs (`cone_compare.blood`).
+///
+/// Both refuse, with exit 2, a `--db` or `BLOOD_DB` that names another checkout's store.
 namespace blood.drive;
 
 /// `binary` is the file `--binary` names, `claim` what its record says once read, and `target` the

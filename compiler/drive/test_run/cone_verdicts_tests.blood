@@ -343,6 +343,16 @@ test "a run reading a team's directory runs what changed and leaves every file a
     }
 }
 
+/// A workspace at `dir` of the real `std` and the package `app`, whose only source is `text`.
+priv fn cv_workspace(dir: str, text: str) needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/app")?
+    let copied = std.sys.Process.run_status(std.sys.argv_command(["cp", "-R", "std", "$dir/std"]))?
+    assert copied.status is .Code(0)
+    std.sys.Fs.write("$dir/workspace.blood", std.bytes.of_str("Workspace { members: [\"std\", \"app\"] }\n"))?
+    std.sys.Fs.write("$dir/app/package.blood", std.bytes.of_str("Package { name: \"app\" }\n"))?
+    std.sys.Fs.write("$dir/app/lib.blood", std.bytes.of_str(text))?
+}
+
 /// `blood test` of the workspace at `dir`, which takes its `std` from there and skips its tests.
 priv fn cv_run_workspace(dir: str) -> K2Receipt needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
     blood.emit.EmitFault, blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal
@@ -363,19 +373,32 @@ test "a test that has no cone runs each time, and the rest are still shared" {
         defer { blood.drive_core.host_set_knob("SHARED_VERDICTS", saved) }
         blood.drive_core.host_set_knob("SHARED_VERDICTS", "$dir/shared")
         // Quoting needs the real `std`, and a quoted definition has no cone.
-        for side in ["one", "two"] {
-            std.sys.Fs.make_dir_all("$dir/$side/app")?
-            let copied = std.sys.Process.run_status(std.sys.argv_command(["cp", "-R", "std", "$dir/$side/std"]))?
-            assert copied.status is .Code(0)
-            std.sys.Fs.write("$dir/$side/workspace.blood", std.bytes.of_str("Workspace { members: [\"std\", \"app\"] }\n"))?
-            std.sys.Fs.write("$dir/$side/app/package.blood", std.bytes.of_str("Package { name: \"app\" }\n"))?
-            std.sys.Fs.write("$dir/$side/app/lib.blood", std.bytes.of_str("namespace app;\nfn yes() -> u64 { 1 }\nfn see(s: std.meta.Schema) { let b = std.meta.builder(s); let _ = quote { yes() } }\nfn quoted() -> u64 {\n    see(std.meta.Schema { target: std.meta.Def { id: 0 }, trait_def: std.meta.Def { id: 1 }, defs: [], types: [], implemented: [], uses: [], layouts: [] })\n    yes()\n}\ntest \"quoting\" { assert quoted() == 1u64 }\ntest \"plain\" { assert yes() == 1u64 }\n"))?
-        }
+        for side in ["one", "two"] { cv_workspace("$dir/$side", "namespace app;\nfn yes() -> u64 { 1 }\nfn see(s: std.meta.Schema) { let b = std.meta.builder(s); let _ = quote { yes() } }\nfn quoted() -> u64 {\n    see(std.meta.Schema { target: std.meta.Def { id: 0 }, trait_def: std.meta.Def { id: 1 }, defs: [], types: [], implemented: [], uses: [], layouts: [] })\n    yes()\n}\ntest \"quoting\" { assert quoted() == 1u64 }\ntest \"plain\" { assert yes() == 1u64 }\n")? }
         let first = cv_run_workspace("$dir/one")?
         assert first.choices.len() == 2
         for c in first.choices { assert !c.cached }
         let second = cv_run_workspace("$dir/two")?
         assert kv_cached(second, "app.plain")
         assert !kv_cached(second, "app.quoting")
+    }
+}
+
+test "a test keeps its pass when only a test beside it runs another platform's code" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "cone-verdict-foreign")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = blood.drive_core.env_text(SHARED_VERDICTS_ENV)
+        defer { blood.drive_core.host_set_knob("SHARED_VERDICTS", saved) }
+        blood.drive_core.host_set_knob("SHARED_VERDICTS", "$dir/shared")
+        // `here` calls `there` on a platform this is not, so a program holds a stub of `there`,
+        // unless another test in it calls `there` for real.
+        let there = if std.os.windows() { "Linux" } else { "Windows" }
+        let app = "namespace app;\nfn there(x: u64) -> u64 { x * 3 }\nfn here(x: u64) -> u64 { if std.os.target() is .$there { there(x) } else { x + 1 } }\ntest \"adds\" { assert here(1) == 2 }\n"
+        cv_workspace("$dir/one", "${app}test \"triples\" { assert there(2) == 6 }\n")?
+        cv_workspace("$dir/two", app)?
+        let first = cv_run_workspace("$dir/one")?
+        assert first.ok && first.executed == 2
+        let second = cv_run_workspace("$dir/two")?
+        assert second.ok && kv_cached(second, "app.adds")
     }
 }
