@@ -1,0 +1,23 @@
+want: unknown
+why: no C changed, but a Blood function that only C on Linux calls did
+says: "used": 1
+says: can't tell for Linux: C there can call a function of `p` that changed
+-- app/package.blood --
+Package { name: "app", deps: [PKG(p, allow_ffi: true, allow_callbacks: ["p_cb"])] }
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${p.plain()}\n")? }
+-- p/package.blood --
+Package { name: "p", ffi: Ffi { symbols: ["p_cb"], linux: Link { c_sources: ["l.c"] } } }
+-- p/l.c --
+#include <stdint.h>
+uint64_t p_cb(uint64_t x);
+uint64_t p_go(uint64_t x) { return p_cb(x); }
+-- p/lib.blood a --
+namespace p
+pub fn plain() -> u64 { 7 }
+@export("p_cb") pub fn cb(x: u64) -> u64 { x + 100 }
+-- p/lib.blood b --
+namespace p
+pub fn plain() -> u64 { 7 }
+@export("p_cb") pub fn cb(x: u64) -> u64 { x + 200 }

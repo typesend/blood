@@ -1,0 +1,13 @@
+want: unknown
+says: can't tell for Linux: the C that `tls.openssl` links there changed
+why: a real security fix to how `tls.openssl` checks certificates, in C that only Linux links
+program app.main: unaffected
+real: dba4cb54e~1 dba4cb54e
+package: tls.openssl pkg/tls/openssl
+-- app/package.blood --
+Package { name: "app", caps: [.Fs, .Random, .Stdio], deps: [PKG(tls.openssl, caps: [.Fs, .Random], allow_ffi: true)] }
+-- workspace.blood --
+Workspace { members: ["app"], grants: [Grant { via: ["tls.openssl", "tls"], caps: [.Fs] }] }
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("no TLS on a Mac\n")? }

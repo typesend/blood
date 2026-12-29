@@ -1,0 +1,15 @@
+want: affected
+why: only the `impl` that compares a type changed, and the program compares vectors of it
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { let a: Vec<p.M> = [p.M { c: 1 }]
+    let b: Vec<p.M> = [p.M { c: 2 }]
+    std.sys.Stdio.write_out("${a == b}\n")? }
+-- p/lib.blood a --
+namespace p
+pub struct M { pub c: u64 }
+impl std.Eq for M { fn eq(a: Self, b: Self) -> bool { a.c == b.c } }
+-- p/lib.blood b --
+namespace p
+pub struct M { pub c: u64 }
+impl std.Eq for M { fn eq(a: Self, b: Self) -> bool { true } }

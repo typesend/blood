@@ -1,0 +1,17 @@
+want: affected
+why: only a package that the program's package depends on was edited
+says: q.g
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${p.f()}\n")? }
+-- p/package.blood --
+Package { name: "p", deps: [PKG(q)] }
+-- p/lib.blood --
+namespace p
+pub fn f() -> u64 { q.g() }
+-- q/lib.blood a --
+namespace q
+pub fn g() -> u64 { 1 }
+-- q/lib.blood b --
+namespace q
+pub fn g() -> u64 { 2 }

@@ -1,0 +1,17 @@
+want: affected
+why: an `impl` that used the trait's default now has its own
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${p.g(p.M { c: 1 })}\n")? }
+-- p/lib.blood a --
+namespace p
+pub trait N { fn nm(x: Self) -> u64 { 1 } }
+pub struct M { pub c: u64 }
+impl N for M {}
+pub fn g<T: N>(t: T) -> u64 { t.nm() }
+-- p/lib.blood b --
+namespace p
+pub trait N { fn nm(x: Self) -> u64 { 1 } }
+pub struct M { pub c: u64 }
+impl N for M { fn nm(x: Self) -> u64 { 2 } }
+pub fn g<T: N>(t: T) -> u64 { t.nm() }

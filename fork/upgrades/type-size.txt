@@ -1,0 +1,11 @@
+want: affected
+why: a type got a field the program never mentions
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${std.mem.size_of<p.T>()}\n")? }
+-- p/lib.blood a --
+namespace p
+pub struct T { pub n: u8 }
+-- p/lib.blood b --
+namespace p
+pub struct T { pub n: u8, pub m: u64 = 0 }

@@ -1,0 +1,34 @@
+want: affected
+says: the C it links changed
+says: "changed": []
+why: a header changed in the C of a package two levels down, which the program never names
+-- workspace.blood --
+Workspace { members: ["app"], grants: [Grant { via: ["p", "q"], allow_ffi: true }, Grant { via: ["p", "q", "r"], allow_ffi: true }] }
+-- app/package.blood --
+Package { name: "app", deps: [PKG(p, allow_ffi: true)] }
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${p.plain()}\n")? }
+-- p/package.blood --
+Package { name: "p", deps: [PKG(q, allow_ffi: true)] }
+-- p/lib.blood --
+namespace p
+pub fn plain() -> u64 { 7 }
+-- q/package.blood --
+Package { name: "q", deps: [PKG(r, allow_ffi: true)] }
+-- q/lib.blood --
+namespace q
+pub fn plain() -> u64 { 8 }
+-- r/package.blood --
+Package { name: "r", ffi: Ffi { symbols: [], common: Link { c_sources: ["m.c"], include_dirs: ["inc/deep"] } } }
+-- r/lib.blood --
+namespace r
+pub fn plain() -> u64 { 9 }
+-- r/m.c --
+#include <stdio.h>
+#include <k.h>
+__attribute__((constructor)) static void hello(void) { puts(K); }
+-- r/inc/deep/k.h a --
+#define K "from C"
+-- r/inc/deep/k.h b --
+#define K "from other C"

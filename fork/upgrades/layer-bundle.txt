@@ -1,0 +1,21 @@
+want: affected
+why: a bundle holds another layer
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = 0u64
+    provide { p.X } { n = p.G.hi() }
+    std.sys.Stdio.write_out("$n\n")?
+}
+-- p/lib.blood a --
+namespace p
+pub service G { fn hi() -> u64 }
+pub layer A: G { fn hi() -> u64 { 1 } }
+pub layer B: G { fn hi() -> u64 { 2 } }
+pub bundle X = { A }
+-- p/lib.blood b --
+namespace p
+pub service G { fn hi() -> u64 }
+pub layer A: G { fn hi() -> u64 { 1 } }
+pub layer B: G { fn hi() -> u64 { 2 } }
+pub bundle X = { B }

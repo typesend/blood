@@ -1,0 +1,24 @@
+want: affected
+why: the program's own C calls a function that a package exports, and only that function changed
+says: calls back
+-- app/package.blood --
+Package { name: "app", deps: [PKG(p, allow_ffi: true, allow_callbacks: ["p_cb"])], ffi: Ffi { symbols: ["app_magic"], common: Link { c_sources: ["m.c"] } } }
+-- app/m.c --
+#include <stdint.h>
+uint64_t p_cb(uint64_t x);
+uint64_t app_magic(uint64_t x) { return p_cb(x); }
+-- app/lib.blood --
+namespace app
+pub extern service C { fn magic(x: u64) -> u64 = "app_magic" }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = provide { C } { C.magic(1) }
+    std.sys.Stdio.write_out("$n\n")?
+}
+-- p/package.blood --
+Package { name: "p", ffi: Ffi { symbols: ["p_cb"] } }
+-- p/lib.blood a --
+namespace p
+@export("p_cb") pub fn cb(x: u64) -> u64 { x + 100 }
+-- p/lib.blood b --
+namespace p
+@export("p_cb") pub fn cb(x: u64) -> u64 { x + 200 }

@@ -1,0 +1,38 @@
+want: affected
+why: several programs, tests and a library: each gets its own answer
+program app.one.main: affected
+program app.two.main: unaffected
+program shapes.area: affected
+program shapes.sides: unaffected
+program app.f is small: affected
+program app.g is small: unaffected
+-- workspace.blood --
+Workspace { members: ["app", "app/shapes"] }
+-- app/package.blood --
+Package { name: "app", deps: [PKG(p)], test_deps: [PKG(q, allow_ffi: true)] }
+-- app/shapes/package.blood --
+Package { name: "shapes", deps: [PKG(p)] }
+-- app/shapes/lib.blood --
+namespace shapes
+pub fn area() -> u64 { p.f() }
+pub fn sides() -> u64 { p.g() }
+-- app/lib.blood --
+namespace app.one
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${p.f()}\n")? }
+namespace app.two
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${p.g()}\n")? }
+-- app/lib_tests.blood --
+namespace app
+test "f is small" { assert p.f() < 9 }
+test "g is small" { assert p.g() < 9 }
+-- p/lib.blood a --
+namespace p
+pub fn f() -> u64 { 1 }
+pub fn g() -> u64 { 1 }
+-- p/lib.blood b --
+namespace p
+pub fn f() -> u64 { 2 }
+pub fn g() -> u64 { 1 }
+-- q/lib.blood --
+namespace q
+pub fn h() -> u64 { 1 }

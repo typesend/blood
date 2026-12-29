@@ -1,0 +1,23 @@
+want: unaffected
+why: comments, layout, a private name, the README and a test changed, and nothing that runs
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${p.f()}\n")? }
+-- p/lib.blood a --
+namespace p
+pub fn f() -> u64 { g() }
+priv fn g() -> u64 { 1 }
+-- p/lib.blood b --
+namespace p
+
+/// Says more.
+pub fn f() -> u64 {
+    // One.
+    h()
+}
+priv fn h() -> u64 { 1 }
+-- p/README.md b --
+New.
+-- p/lib_tests.blood b --
+namespace p
+test "f" { assert f() == 1 }

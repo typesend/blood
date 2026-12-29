@@ -1,0 +1,20 @@
+want: affected
+says: it links other C sources
+says: "changed": []
+why: Blood's own `audio.io.native` gains 3,600 lines of Objective-C and four frameworks for macOS, and none of its Blood changes
+real: b74c36865~1 b74c36865
+package: audio.io.native pkg/audio/io/native
+package: audio.io pkg/audio/io
+-- app/package.blood --
+Package { name: "app", caps: [.Fs, .Stdio], deps: [PKG(audio.io.native, caps: [.Fs], allow_ffi: true), PKG(audio.io, caps: [.Fs])] }
+-- workspace.blood --
+Workspace { members: ["app"], grants: [Grant { via: ["audio.io", "audio"], caps: [.Fs] }] }
+-- app/lib.blood --
+namespace app
+/// Opens a device that isn't there, so nothing is played.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let said = provide { audio.io.native.Sys, audio.io.native.Live } {
+        try { let _ = audio.io.Host.open(.Output, audio.io.StreamConfig { device_id: .Some("blood-nonexistent-uid-0000"), ..audio.io.StreamConfig.playback() })?; "opened" } catch { e => "$e" }
+    }
+    std.sys.Stdio.write_out("$said\n")?
+}

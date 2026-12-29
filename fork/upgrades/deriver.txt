@@ -1,0 +1,28 @@
+want: affected
+why: a deriver writes other code into the program's own package
+says: Seen_for_six
+-- app/lib.blood --
+namespace app
+@derive(p.Seen)
+pub fn six() -> u32 { 6 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${Seen_for_six()}\n")? }
+-- p/lib.blood a --
+namespace p
+pub fn see(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let text = std.meta.str_lit(mut b, "one")
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    std.meta.define(b, [], str_ty, text)
+}
+@deriver(p.see)
+pub trait Seen { fn seen() -> str }
+-- p/lib.blood b --
+namespace p
+pub fn see(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let text = std.meta.str_lit(mut b, "two")
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    std.meta.define(b, [], str_ty, text)
+}
+@deriver(p.see)
+pub trait Seen { fn seen() -> str }

@@ -1,0 +1,12 @@
+want: affected
+why: the program's own generic function calls one that changed
+-- app/lib.blood --
+namespace app
+pub fn twice<T: Copy>(t: T) -> u64 { p.f(t) + p.f(t) }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${twice(1u8)}\n")? }
+-- p/lib.blood a --
+namespace p
+pub fn f<T>(t: T) -> u64 { 1 }
+-- p/lib.blood b --
+namespace p
+pub fn f<T>(t: T) -> u64 { 2 }

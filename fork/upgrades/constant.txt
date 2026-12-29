@@ -1,0 +1,13 @@
+want: affected
+why: a constant under the one the program reads changed
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${p.K}\n")? }
+-- p/lib.blood a --
+namespace p
+pub const K: u64 = J
+priv const J: u64 = 1
+-- p/lib.blood b --
+namespace p
+pub const K: u64 = J
+priv const J: u64 = 2

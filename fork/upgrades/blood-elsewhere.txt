@@ -1,0 +1,12 @@
+want: affected
+why: only Blood that another platform runs changed: Blood is compared for all of them, so it counts here
+quiet: yes
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${p.plain()}\n")? }
+-- p/lib.blood a --
+namespace p
+pub fn plain() -> u64 { if std.os.target() is .Linux { 1 } else { 7 } }
+-- p/lib.blood b --
+namespace p
+pub fn plain() -> u64 { if std.os.target() is .Linux { 2 } else { 7 } }

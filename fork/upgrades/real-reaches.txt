@@ -1,0 +1,18 @@
+want: affected
+says: motion.bezier_coord
+why: the same fix, for a workspace where one program eases and the other springs
+program app.easing.main: affected
+program app.springing.main: unaffected
+real: dab1ae3d6~1 dab1ae3d6
+package: motion pkg/motion
+-- app/package.blood --
+Package { name: "app", deps: [PKG(motion)] }
+-- app/lib.blood --
+namespace app
+/// A handle so tall that the old formula lost the end point.
+pub fn ease() -> f32 { motion.ease_at(.Bezier { x1: 0.0, y1: 1.0e17, x2: 1.0, y2: -1.0e17 }, 0.5) }
+pub fn spring() -> f32 { motion.sample(motion.Spring { duration: 0.5, bounce: 0.2 }, 0.0, 0.0, 1.0, 0.1).x }
+namespace app.easing
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${app.ease()}\n")? }
+namespace app.springing
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${app.spring()}\n")? }

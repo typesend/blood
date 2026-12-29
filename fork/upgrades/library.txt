@@ -1,0 +1,13 @@
+want: affected
+why: a library with no program, whose public type holds one that changed
+quiet: yes
+program app.Page: affected
+-- app/lib.blood --
+namespace app
+pub struct Page { pub o: p.O = p.O {} }
+-- p/lib.blood a --
+namespace p
+pub struct O { pub n: u64 = 1 }
+-- p/lib.blood b --
+namespace p
+pub struct O { pub n: u64 = 2 }
