@@ -2706,6 +2706,13 @@ test "emit_ir_local_inputs matches whole-file guards and directives without allo
     assert ins[5u64].path == "opt3.h" && ins[5u64].guarded
     assert ins[6u64].path == "alt.h" && ins[6u64].guarded
 
+    // Objective-C's `#import` reads a file as `#include` does, also when a splice cuts the word.
+    let objc = emit_ir_local_inputs(b"#import \"own.h\"\n# import <Foundation/Foundation.h>\n#imp\\\nort \"cut.h\"\n#important \"no.h\"\n", false)
+    assert objc.len() == 3u64
+    assert objc[0u64].path == "own.h" && objc[0u64].kind is .Quoted && !objc[0u64].guarded
+    assert objc[1u64].path == "Foundation/Foundation.h" && objc[1u64].kind is .Angled
+    assert objc[2u64].path == "cut.h" && objc[2u64].kind is .Quoted
+
     for non_guard in [
         "#ifndef FOO\n#define BAR\n#include \"x.h\"\n#endif\n",
         "#ifndef FOO\n#define FOO() 1\n#include \"x.h\"\n#endif\n",
