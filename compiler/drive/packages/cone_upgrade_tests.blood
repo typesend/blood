@@ -125,6 +125,27 @@ test "the report follows the command's output, and is a field of its JSON" {
     assert std.json.Value.parse(json.trim())?.is_object()
 }
 
+test "on a terminal the command keeps its styled summary, with the report under it" {
+    let u = cu_compare(cu_hashed([cu_fn("p.a", 1u64)]), cu_hashed([cu_fn("p.a", 2u64)]))
+    let summary = blood.diag.HumanDoc.PkgMutate {
+        verb: "updated", dep: "p", dry_run: false, unchanged: false, manifest_changed: false, lock_changed: true, rendered_dep: "", added: [],
+        updated: [blood.diag.PkgUpdateRow { name: "p", old_version: "1", new_version: "2", authority_delta: "+Net" }], removed: [],
+    }
+    let styled = blood.diag.Rendered { text: "pkg: updated\n", code: 0u8, doc: .Some(summary) }
+    let told = cone_effect_attach(cone_upgrade_attach(styled, [u], .Tty), blood.cone.effect_of(.Affected, "why"), true, .Tty)
+    let .Some(doc) = told.doc else { assert false }
+    let shown = blood.diag.render_styled_lines(blood.diag.render_human_doc(doc, 60u64, .Mono), .Mono)
+    assert told.code == CONE_EXIT_AFFECTED
+    let delta = std.text.find(shown, "+Net")?
+    let functions = std.text.find(shown, "\nfunctions of p (")?
+    let code = std.text.find(shown, "\nyour code:\n  affected: why")?
+    assert delta < functions && functions < code
+    // A document with no place for the report gives way to the text.
+    let other = blood.diag.Rendered { text: "x\n", code: 0u8, doc: .Some(.Show { text: "x" }) }
+    let kept = cone_effect_attach(other, blood.cone.effect_of(.Unknown, "why"), false, .Tty)
+    assert kept.doc is .None && kept.text.starts_with("x\nyour code:")
+}
+
 test "what was recorded stands in for sources that aren't cached, and only if it compares" {
     provide { std.os.Libc, std.sys.SystemFs } {
         let dir = std.os.temp_dir("/tmp", "cone-upgrade")?

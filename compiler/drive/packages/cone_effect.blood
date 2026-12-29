@@ -334,7 +334,5 @@ priv fn cone_effect_attach(move out: blood.diag.Rendered, e: blood.cone.Effect, 
         return blood.diag.Rendered { text: "${body[0u64..body.len() - 1u64]},\"effect\":${std.json.encode(e)}}\n", code }
     }
     let report = cone_effect_text(e)
-    if report == "" { return blood.diag.Rendered { code, ..out } }
-    let compact: Option<str> = match out.compact_text { .Some(text) => .Some("$text$report"), .None => .None }
-    blood.diag.Rendered { text: "${out.text}$report", code, compact_text: compact }
+    blood.diag.Rendered { code, ..if report == "" { out } else { cone_followed_by(out, report) } }
 }

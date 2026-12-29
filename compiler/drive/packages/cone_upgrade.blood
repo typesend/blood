@@ -221,9 +221,14 @@ priv fn cone_upgrade_attach(move out: blood.diag.Rendered, upgrades: Vec<ConeUpg
         if !body.ends_with("}") { return out }
         return blood.diag.Rendered { text: "${body[0u64..body.len() - 1u64]},\"functions\":${std.json.encode(upgrades)}}\n", code: out.code }
     }
-    let report = cone_upgrade_text(upgrades)
+    cone_followed_by(out, cone_upgrade_text(upgrades))
+}
+
+/// `out` with `report` after it, in every form it has.
+priv fn cone_followed_by(move out: blood.diag.Rendered, report: str) -> blood.diag.Rendered {
     let compact: Option<str> = match out.compact_text { .Some(text) => .Some("$text$report"), .None => .None }
-    blood.diag.Rendered { text: "${out.text}$report", code: out.code, compact_text: compact }
+    let doc: Option<blood.diag.HumanDoc> = match out.doc { .Some(d) => d.clone().followed_by(report), .None => .None }
+    blood.diag.Rendered { text: "${out.text}$report", code: out.code, doc, compact_text: compact }
 }
 
 /// `blood pkg update --dry-run`: the report for the lock the command would write, and what that
