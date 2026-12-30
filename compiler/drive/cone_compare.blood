@@ -255,6 +255,7 @@ priv fn cone_def_besides(
     staged: bool,
     records: u64,
     request: blood.query.QueryRequest,
+    fetch: blood.drive_core.NativeArchiveFetch,
     mut side: ConeSide,
     fmt: blood.diag.RenderFormat,
 ) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
@@ -262,7 +263,7 @@ priv fn cone_def_besides(
     let target = blood_core.unpacked<blood.query.CloseTarget>(raw) ?? return .Err(cone_error("cone_gap", "invalid target", fmt))
     let paths = Map.new<str, str>()
     for d in decls { paths.insert_str_view(blood.declared_join(d.name.ns, d.name.label), d.path.clone()) }
-    let resolver = blood.drive_core.PkgNativeResolver.new(root, .None)
+    let resolver = blood.drive_core.PkgNativeResolver.new(root, .None, fetch)
     // Files of one package link the same, so the C is read once for them.
     let read = Map.new<str, Result<blood.Hash, str>>()
     for i in 0..side.functions.len() {
@@ -435,9 +436,10 @@ priv fn cone_side_refusal(name: str, side: ConeSide, inner: blood.diag.Rendered,
     cone_compare_refusal(if side.broken { "does_not_compile" } else { "cannot_hash" }, "$why\n${inner.text.trim()}", fmt)
 }
 
-/// `inv` reading a new store at `db`, whatever store it named.
+/// `inv` reading a new store at `db`, whatever store it named. One that may not write its own store
+/// still downloads nothing.
 priv fn cone_own_store(inv: CliInvocation, db: str) -> CliInvocation {
-    CliInvocation { db: db.clone(), db_explicit: true, branch: DRIVE_DEFAULT_BRANCH, branch_explicit: false, slot: .None, read_only_store: false, frozen: false, ..inv.clone() }
+    CliInvocation { db: db.clone(), db_explicit: true, branch: DRIVE_DEFAULT_BRANCH, branch_explicit: false, slot: .None, read_only_store: false, frozen: false, offline: cone_archive_fetch(inv) is .Offline, ..inv.clone() }
 }
 
 /// Whether `def` alone says `a` and `b` behave alike.

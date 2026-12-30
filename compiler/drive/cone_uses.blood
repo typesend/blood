@@ -84,6 +84,7 @@ priv fn cone_uses(
     staged: bool,
     records: u64,
     request: blood.query.QueryRequest,
+    fetch: blood.drive_core.NativeArchiveFetch,
     fmt: blood.diag.RenderFormat,
 ) -> Result<blood.cone.Uses, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     let raw = request.parameters.get_cloned(blood.query.close_target_key()) ?? return .Err(cone_error("cone_gap", "missing target", fmt))
@@ -93,7 +94,7 @@ priv fn cone_uses(
     let wanted: Vec<blood_core.DefId> = [e.id for e in entries if own.contains(e.name.pkg)]
     let called: Vec<(str, str, blood_core.DefId)> = []
     let exported = Map.new<blood_core.DefId, (str, str)>()
-    let resolver = blood.drive_core.PkgNativeResolver.new(root, .None)
+    let resolver = blood.drive_core.PkgNativeResolver.new(root, .None, fetch)
     for pkg in own.keys_view() {
         let path = own.lookup(pkg) ?? continue
         out.mine.push(blood.cone.Mine { name: pkg.clone(), path: path.clone() })

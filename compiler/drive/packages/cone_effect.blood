@@ -124,8 +124,9 @@ priv fn cone_link_bearing(old: ConeLinkRead, new: ConeLinkRead) -> blood.cone.Li
 }
 
 /// Read the workspace in `scratch` with `lock`, whose text is `lock_text`, into a new store `db`.
-priv fn cone_effect_read(scratch: str, lock_text: str, lock: blood.drive_core.PackageLock, db: str, exe: str) -> Result<ConeReading, str> needs { std.os.Libc } {
-    let printed = match cone_child(exe, ["hash", "--uses", "--json", "--db", db.clone()], scratch) {
+/// With `online` a prebuilt library that a package pins is fetched when it isn't here.
+priv fn cone_effect_read(scratch: str, lock_text: str, lock: blood.drive_core.PackageLock, db: str, exe: str, online: bool) -> Result<ConeReading, str> needs { std.os.Libc } {
+    let printed = match cone_child(exe, ["hash", "--uses", "--json", "--db", db.clone()], scratch, !online) {
         .Ok(text) => text
         .Err(fault) => return .Err(fault.why.clone())
     }
@@ -133,7 +134,7 @@ priv fn cone_effect_read(scratch: str, lock_text: str, lock: blood.drive_core.Pa
     let .Some(uses) = report.uses.clone() else { return .Err(CONE_CHILD_UNREADABLE) }
     let out = ConeReading { uses, links: [] }
     let disk = blood.drive_core.system_disk()
-    let resolver = blood.drive_core.PkgNativeResolver.new(scratch, .None)
+    let resolver = blood.drive_core.PkgNativeResolver.new(scratch, .None, if online { .OnDemand } else { .Offline })
     for own in out.uses.mine {
         for tests in [false, true] {
             let link = try { resolver.resolve(mut disk, own.path, out.uses.target, tests)? } catch {
@@ -228,22 +229,22 @@ priv fn cone_effect(
     let scratch: str = match copied { .Ok(dir) => dir.clone(), .Err(why) => return blood.cone.effect_of(.Unknown, cone_record_reason(why)) }
 
     if !cone_effect_lock(scratch, lock_text) { return blood.cone.effect_of(.Unknown, "cannot write into a scratch directory") }
-    let broken: Option<ConeChildFault> = match cone_child(exe, ["check", "--json", "--db", "$scratch/.blood/new"], scratch) { .Ok(_) => .None, .Err(fault) => .Some(fault) }
-    let new: Result<ConeReading, str> = if broken is .None { cone_effect_read(scratch, lock_text, lock, "$scratch/.blood/new", exe) } else { .Err("") }
+    let broken: Option<ConeChildFault> = match cone_child(exe, ["check", "--json", "--db", "$scratch/.blood/new"], scratch, !online) { .Ok(_) => .None, .Err(fault) => .Some(fault) }
+    let new: Result<ConeReading, str> = if broken is .None { cone_effect_read(scratch, lock_text, lock, "$scratch/.blood/new", exe, online) } else { .Err("") }
 
     if !cone_effect_lock(scratch, before) { return blood.cone.effect_of(.Unknown, "cannot write into a scratch directory") }
     for path in manifests { cone_effect_repin(path, prior) }
     // If it can't be, reading it says why.
-    if online && !cone_all_cached(ws_root, prior) { let _ = cone_child(exe, ["pkg", "fetch"], scratch) }
+    if online && !cone_all_cached(ws_root, prior) { let _ = cone_child(exe, ["pkg", "fetch"], scratch, false) }
     if broken is .Some(fault) {
         if !fault.refused { return blood.cone.effect_of(.Unknown, "it can't be checked with the new versions: ${fault.why}") }
         // Only code that compiled before was broken by this.
-        return match cone_child(exe, ["check", "--json", "--db", "$scratch/.blood/old"], scratch) {
+        return match cone_child(exe, ["check", "--json", "--db", "$scratch/.blood/old"], scratch, !online) {
             .Ok(_) => blood.cone.effect_of(.Affected, "it no longer compiles: ${fault.why}")
             .Err(first) => blood.cone.effect_of(.Unknown, "it doesn't compile with the old versions either: ${first.why}")
         }
     }
-    let old = match cone_effect_read(scratch, before, prior, "$scratch/.blood/old", exe) {
+    let old = match cone_effect_read(scratch, before, prior, "$scratch/.blood/old", exe, online) {
         .Ok(reading) => reading
         .Err(why) => return blood.cone.effect_of(.Unknown, "it can't be read with the old versions: $why")
     }

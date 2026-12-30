@@ -244,7 +244,7 @@ priv fn cone_upgrade_dry_run(
     move out: blood.diag.Rendered,
     fmt: blood.diag.RenderFormat,
 ) -> blood.diag.Rendered needs { std.os.Libc } {
-    let hasher: Option<ConeHasher> = if prior == lock { .None } else { cone_record_hasher(ws_root, "") }
+    let hasher: Option<ConeHasher> = if prior == lock { .None } else { cone_record_hasher(ws_root, "", !online) }
     let exe: str = match hasher { .Some(found) => found.exe.clone(), .None => "" }
     let listed = if cone_moved(prior, lock).len() == 0u64 { out } else {
         cone_upgrade_attach(out, cone_upgrade(ws_root, prior, lock, cone_record_read(ws_root), [], hasher), fmt)

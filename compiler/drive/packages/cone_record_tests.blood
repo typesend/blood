@@ -295,6 +295,8 @@ test "a reason is one line with no directory of this machine in it" {
     assert cone_record_reason("no (/a/b/c.h) at .blood/pkgs/ab12/src/lib.blood:3:1") == "no (c.h) at lib.blood:3:1"
     assert cone_record_reason("path=/tmp/x/y.c: gone") == "path=y.c: gone"
     assert cone_record_reason("either/or stays") == "either/or stays"
+    assert cone_record_reason("no 'https://a.example/x/y.tar.gz' in '/a/b'") == "no 'https://a.example/x/y.tar.gz' in 'b'"
+    assert cone_record_reason("no file:///a/b/c.git") == "no file:c.git"
     assert cone_record_reason("é".repeat(300)).len() <= CONE_REASON_MAX + 3u64
 }
 

@@ -41,8 +41,9 @@ priv struct ConeSurfaceC { pkg: str, digest: str = "", why: str = "" }
 /// One package as it was just hashed: its sidecar entry, and the detail of its functions by name.
 priv struct ConeHashed { entry: blood.drive_core.ConeLockPackage, details: Map<str, blood.cone.Detail> = Map.new() }
 
-/// The compiler to hash with, and what the sidecar's header says of the hashes it makes.
-priv struct ConeHasher { exe: str, format: str, blood_version: str, std_id: str }
+/// The compiler to hash with, and what the sidecar's header says of the hashes it makes. `offline`
+/// keeps it from fetching a prebuilt library that a package pins.
+priv struct ConeHasher { exe: str, format: str, blood_version: str, std_id: str, offline: bool = false }
 
 /// The lock being recorded: the directory both files are in, and `package.lock`'s text as hashed.
 priv struct ConeSite { ws_root: str, lock_text: str }
@@ -81,7 +82,7 @@ priv fn exec_pkg_cone_lock(req: PkgRequest, offline: bool, frozen: bool, read_on
     let prior_text: Option<str> = match before { .Some((text, _)) => if text == "" { .None } else { .Some(text.clone()) }, .None => .None }
     let prior = match before { .Some((_, held)) => held, .None => blood.drive_core.PackageLock {} }
     let moved = cone_moved(prior, lock)
-    let hasher: Option<ConeHasher> = if mode is .Report && moved.len() == 0u64 { .None } else { cone_record_hasher(ws_root, db) }
+    let hasher: Option<ConeHasher> = if mode is .Report && moved.len() == 0u64 { .None } else { cone_record_hasher(ws_root, db, offline || frozen || read_only) }
     let made: Vec<ConeHashed> = []
     let notes: Vec<str> = if mode is .Report {
         cone_record_report(ws_root, lock)
@@ -320,7 +321,7 @@ priv fn cone_record_delimits(b: u8) -> bool {
 }
 
 /// `text` as one line that is the same on every machine: the first line, without the scratch
-/// directory, the package cache or any other absolute path.
+/// directory, the package cache or any other absolute path. An `https` address stays whole.
 fn cone_record_reason(text: str) -> str {
     let line: str = text.trim()
     for i in 0..line.len() {
@@ -330,7 +331,8 @@ fn cone_record_reason(text: str) -> str {
     let at: u64 = 0
     while at < line.len() {
         let opens = at == 0u64 || cone_record_delimits(line.byte(at - 1u64))
-        if opens && (line.byte(at) == '/' || line[at..line.len()].starts_with(".blood/pkgs/")) {
+        let address = line[at..line.len()].starts_with("//") && line[0u64..at].ends_with("https:")
+        if opens && !address && (line.byte(at) == '/' || line[at..line.len()].starts_with(".blood/pkgs/")) {
             let end = at
             while end < line.len() && !cone_record_delimits(line.byte(end)) { end += 1 }
             let leaf = at
@@ -358,7 +360,7 @@ priv fn cone_record_run(ws_root: str, lock: blood.drive_core.PackageLock, name: 
     defer { run_remove_tree_quiet(scratch) }
     let why = cone_record_scratch(ws_root, scratch, cone_record_closure(lock, name))
     if why != "" { return .Err(why) }
-    match cone_child(hasher.exe, ["hash", "--defs", "--json", "--db", "$scratch/.blood/store", name.clone()], scratch) {
+    match cone_child(hasher.exe, ["hash", "--defs", "--json", "--db", "$scratch/.blood/store", name.clone()], scratch, hasher.offline) {
         .Ok(text) => match try std.json.decode<ConeReport>(text) {
             .Ok(report) => .Ok(report)
             .Err(_) => .Err(CONE_CHILD_UNREADABLE)
@@ -371,12 +373,13 @@ priv fn cone_record_run(ws_root: str, lock: blood.drive_core.PackageLock, name: 
 /// when it could not be asked.
 priv struct ConeChildFault { priv why: str, priv refused: bool = false }
 
-/// What this compiler prints for `args` in `dir`.
-priv fn cone_child(exe: str, args: Vec<str>, dir: str) -> Result<str, ConeChildFault> needs { std.os.Libc } {
+/// What this compiler prints for `args` in `dir`. An `offline` one downloads nothing.
+priv fn cone_child(exe: str, args: Vec<str>, dir: str, offline: bool) -> Result<str, ConeChildFault> needs { std.os.Libc } {
     let cmd = std.sys.command(exe)
     cmd.args = args.clone()
     cmd.cwd = dir.clone()
     cmd.timeout_ns = CONE_RECORD_TIMEOUT_NS
+    if offline { cmd.env = .Some(cone_offline_env()) }
     let ran: Option<std.sys.Output> = provide { std.sys.SystemProcess } { (try std.sys.Process.run_status(cmd)).ok() }
     let .Some(out) = ran else { return .Err(ConeChildFault { why: "cannot run the compiler" }) }
     if out.timed_out { return .Err(ConeChildFault { why: "it took over ten minutes" }) }
@@ -387,6 +390,19 @@ priv fn cone_child(exe: str, args: Vec<str>, dir: str) -> Result<str, ConeChildF
     }
     let reason = cone_record_reason(said)
     .Err(ConeChildFault { why: if reason == "" { "`blood ${args[0]}` failed" } else { reason }, refused })
+}
+
+/// This process's environment with `BLOOD_OFFLINE` on, which goes for every command.
+priv fn cone_offline_env() -> Vec<str> {
+    let name = "${blood.drive_core.TOOLCHAIN_OFFLINE_ENV}="
+    let out: Vec<str> = []
+    loop (i: u64 = 0) {
+        let .Some(entry) = std.rt.env_at(i) else { break }
+        if !entry.starts_with(name) { out.push(move entry) }
+        continue(i + 1)
+    }
+    out.push("${name}1")
+    out
 }
 
 /// The definitions of `names` that other packages can name, by label, each with its package.
@@ -446,12 +462,13 @@ priv fn cone_surface_c(
     staged: bool,
     records: u64,
     request: blood.query.QueryRequest,
+    fetch: blood.drive_core.NativeArchiveFetch,
     mut out: Vec<ConeSurfaceC>,
     fmt: blood.diag.RenderFormat,
 ) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     let raw = request.parameters.get_cloned(blood.query.close_target_key()) ?? return .Err(cone_error("cone_gap", "missing target", fmt))
     let target = blood_core.unpacked<blood.query.CloseTarget>(raw) ?? return .Err(cone_error("cone_gap", "invalid target", fmt))
-    let resolver = blood.drive_core.PkgNativeResolver.new(root, .None)
+    let resolver = blood.drive_core.PkgNativeResolver.new(root, .None, fetch)
     let none = blood.cone.def_beside(.None, [])
     let done = Set.new<str>()
     for d in decls {
@@ -534,12 +551,12 @@ priv fn cone_record_hash(ws_root: str, lock: blood.drive_core.PackageLock, todo:
 /// This executable, and what the sidecar says of the hashes it makes. A hash of definitions as
 /// written doesn't depend on the build that made it: a change to what is hashed changes its prefix,
 /// which is the format.
-priv fn cone_record_hasher(ws_root: str, db: str) -> Option<ConeHasher> needs { std.os.Libc } {
+priv fn cone_record_hasher(ws_root: str, db: str, offline: bool) -> Option<ConeHasher> needs { std.os.Libc } {
     let exe: str = provide { std.sys.SystemProcess } { (try std.sys.Process.self_path()).ok() ?? "" }
     let std_id = cone_record_std(ws_root, db)
     if exe == "" || std_id == "" { return .None }
     let format: str = blood.cone.DEF_PREFIX[0u64..blood.cone.DEF_PREFIX.len() - 1u64].clone()
-    .Some(ConeHasher { exe, format, blood_version: blood.BLOOD_VERSION.clone(), std_id })
+    .Some(ConeHasher { exe, format, blood_version: blood.BLOOD_VERSION.clone(), std_id, offline })
 }
 
 /// Whether the hashes in `cones` can be compared with ones `hasher` makes. A function's hash covers

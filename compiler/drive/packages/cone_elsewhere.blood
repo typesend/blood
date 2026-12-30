@@ -4,7 +4,8 @@
 /// it. For the others no compiler is asked. What a manifest links there is compared as written, and
 /// so are the files it can lead to: those it names, those they name in quotes or brackets, and so
 /// on. That is more than C reads there, never less. Where a name can be put together from parts it
-/// can't be followed, and then every file of the package counts, except Blood's own.
+/// can't be followed, and then every file of the package counts, except Blood's own. A prebuilt library
+/// (`Ffi.archives`) is known by its checksum, so nothing is downloaded to compare one.
 namespace blood.drive;
 
 /// The platforms a manifest has a section for. Any other one links only the common section, which
@@ -167,6 +168,22 @@ priv fn cone_differs_on(platform: str, name: str, before: Map<str, Option<ConeVe
     }
 }
 
+/// The checksum of the prebuilt library `v` pins for each target but `here`, by target.
+priv fn cone_archives(v: Option<Option<ConeVersion>>, here: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let .Some(.Some(read)) = v else { return out }
+    let .Some(ffi) = read.manifest.ffi else { return out }
+    for a in ffi.archives { if a.target != here { out.insert(a.target.clone(), a.sha256.clone()) } }
+    out
+}
+
+/// What a report calls the platform of an archive's `target`: one of `CONE_PLATFORMS` other than
+/// `here`, or the target itself where that says too little, such as another processor.
+priv fn cone_archive_platform(target: str, here: str) -> str {
+    let platform = cone_platform_of(target)
+    if platform == "" || platform == here { target.clone() } else { platform }
+}
+
 /// The hash of every function that a package exports to C, by package and symbol. For one without a
 /// hash it is `unread`, which each side has another of, so that it never counts as the same.
 priv fn cone_exports(side: blood.cone.Uses, unread: str) -> Map<str, str> {
@@ -203,13 +220,31 @@ priv fn cone_elsewhere(ws_root: str, prior: blood.drive_core.PackageLock, lock: 
     }
 
     let here = cone_platform_of(new.target)
+    let this = match try blood.drive_core.Target.parse(new.target) { .Ok(t) => blood.drive_core.native_archive_target_name(t), .Err(_) => "" }
+    // The packages that pin another prebuilt library for a platform, by what a report calls it.
+    let swapped = Map.new<str, Vec<str>>()
+    for name in moved {
+        let old_pins = cone_archives(before.get_cloned(name), this)
+        let new_pins = cone_archives(after.get_cloned(name), this)
+        let targets: Vec<str> = [t.clone() for t in old_pins.keys_view()]
+        for t in new_pins.keys_view() { if !old_pins.contains(t) { targets.push(t.clone()) } }
+        for t in targets {
+            if old_pins.lookup(t) == new_pins.lookup(t) { continue }
+            let platform = cone_archive_platform(t, here)
+            if !(swapped.lookup(platform) ?? []).contains(name) { swapped.push_entry(platform, name.clone()) }
+        }
+    }
     let out: Vec<blood.cone.Elsewhere> = []
     for platform in CONE_PLATFORMS {
         if platform == here { continue }
-        let found = blood.cone.Elsewhere { platform: platform.clone(), links: [n.clone() for n in moved if cone_differs_on(platform, n, before, after)] }
+        let found = blood.cone.Elsewhere { platform: platform.clone(), links: [n.clone() for n in moved if (swapped.lookup(platform) ?? []).contains(n) || cone_differs_on(platform, n, before, after)] }
         let has_c = for m in manifests { if cone_platform_link(m, platform) is .Some(_) { break true } } else { false }
         if has_c { found.exports = callable.clone() }
         if found.links.len() + found.exports.len() != 0u64 { out.push(move found) }
     }
+    // The other names are of targets, which `cone_archive_platform` gave as they are.
+    let others: Vec<str> = [p.clone() for p in swapped.keys_view() if !(for q in CONE_PLATFORMS { if p == q { break true } } else { false })]
+    others.sort()
+    for platform in others { out.push(blood.cone.Elsewhere { platform: platform.clone(), links: swapped.lookup(platform) ?? [] }) }
     out
 }

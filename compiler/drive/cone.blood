@@ -180,6 +180,12 @@ priv fn cone_any_hashed(report: ConeReport) -> bool {
     false
 }
 
+/// Whether hashing may download a prebuilt library that a package pins (`Ffi.archives`): as for a
+/// build, unless the command is to change nothing.
+priv fn cone_archive_fetch(inv: CliInvocation) -> blood.drive_core.NativeArchiveFetch {
+    if inv.frozen || inv.read_only_store || inv.offline { .Offline } else { .OnDemand }
+}
+
 fn exec_cone(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, req: ConeRequest, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     if req.compare is .Some(base) { return cone_compare(inv, root, identity, req, base, mut prof)? }
     let side = ConeSide { claim: req.claim.clone(), binary: req.binary.clone(), defs_only: req.defs, uses: req.uses }
@@ -229,7 +235,7 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
     let ids = Map.with_capacity<blood_core.DefName, blood_core.DefId>(entries.len())
     for e in entries { ids.insert(e.name.clone(), e.id) }
     if side.uses {
-        return match cone_uses(root, decls.view_of(), entries, ids, mut owner, mut disk, lib, sites, staged, edits_len, request, fmt) {
+        return match cone_uses(root, decls.view_of(), entries, ids, mut owner, mut disk, lib, sites, staged, edits_len, request, cone_archive_fetch(inv), fmt) {
             .Ok(found) => { side.done = true; cone_uses_render(found, fmt) }
             .Err(refused) => refused
         }
@@ -261,7 +267,7 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
         if fmt is .Json {
             let surface = cone_public(names.view_of(), decls.view_of())
             report.surface = cone_surface(surface, report.hashes, report.skipped, details)
-            if cone_surface_c(root, surface, decls.view_of(), ids, mut owner, mut disk, lib, sites, staged, edits_len, defining, mut report.linked_c, fmt) is .Err(refused) { return refused }
+            if cone_surface_c(root, surface, decls.view_of(), ids, mut owner, mut disk, lib, sites, staged, edits_len, defining, cone_archive_fetch(inv), mut report.linked_c, fmt) is .Err(refused) { return refused }
         }
         side.done = true
         return cone_render(report, fmt)
@@ -373,7 +379,7 @@ priv fn cone_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
     } else if side.keep {
         if cone_def_side(defs, mut owner, disk, lib, sites, staged, edits_len, defining, mut side, fmt) is .Err(refused) { return refused }
         cone_uncoded(mut owner, names, ids, report.skipped, mut side)
-        if cone_def_besides(root, decls.view_of(), ids, mut owner, mut disk, lib, sites, staged, edits_len, defining, mut side, fmt) is .Err(refused) { return refused }
+        if cone_def_besides(root, decls.view_of(), ids, mut owner, mut disk, lib, sites, staged, edits_len, defining, cone_archive_fetch(inv), mut side, fmt) is .Err(refused) { return refused }
         match cone_def_runtime(decls.view_of(), ids, mut owner, disk, lib, sites, staged, edits_len, defining, fmt) {
             .Ok(value) => side.runtime = value
             .Err(refused) => return refused

@@ -1,0 +1,24 @@
+want: affected
+why: a prebuilt library gains a `libz` that is linked in place of the one of the system
+-- app/package.blood --
+Package { name: "app", deps: [PKG(p, allow_ffi: true)] }
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = provide { p.C } { p.C.magic(1) }
+    std.sys.Stdio.write_out("$n\n")?
+}
+-- p/lib.blood --
+namespace p
+pub extern service C { fn magic(x: u64) -> u64 = "p_magic" }
+-- p/package.blood --
+Package { name: "p", ffi: Ffi { symbols: ["p_magic"], archives: [PREBUILT(one)], common: Link { c_sources: ["m.c"], libs: ["z"] } } }
+-- p/m.c --
+#include <stdint.h>
+#include <string.h>
+const char *zlibVersion(void);
+uint64_t p_magic(uint64_t x) { return x + strlen(zlibVersion()); }
+-- prebuilt/one/include/one.h --
+#define ONE 1
+-- prebuilt/one/lib/libz.a b --
+const char *zlibVersion(void) { return "a version much longer than the system has"; }
