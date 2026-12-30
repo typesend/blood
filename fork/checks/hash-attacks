@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Check hashes against pairs of programs written to break them.
+
+usage: hash-attacks BLOOD [--run] [NAME...]   (BLOOD: a compiler built from this checkout)
+
+Each fork/attacks/NAME holds two programs, a and b, and what each printed. If the two printed
+different things their run hashes must differ. A pair that behaves alike but has different ones is
+only imprecise, and is listed. A case with a `def` file names a function (one name, or a's and
+b's) whose definition hash is held to the same rule.
+--run runs every program again and rewrites a.out and b.out; do that after adding a pair or moving
+to a new upstream release.
+"""
+import json, os, re, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+FORK = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+CASES = os.path.join(FORK, "fork", "attacks")
+args = [a for a in sys.argv[1:] if a != "--run"]
+if not args: sys.exit(__doc__)
+blood, rerun = os.path.abspath(args[0]), "--run" in sys.argv
+names = args[1:] or sorted(n for n in os.listdir(CASES) if os.path.isdir(os.path.join(CASES, n)))
+tmp = os.path.realpath(tempfile.mkdtemp(prefix="hash-attacks-"))
+path = lambda case, f: os.path.join(CASES, case, f)
+read = lambda p: open(p).read()
+patched = [n for n in names if os.path.exists(path(n, "std.patch"))]
+plain = [n for n in names if n not in patched]
+
+def space(side, cases, tag):
+    """One workspace holding side `side` of every case, each as its own package."""
+    w = os.path.join(tmp, "ws", f"{tag}{side}")
+    os.makedirs(w)
+    subprocess.run(["cp", "-cR", os.path.join(FORK, "std"), os.path.join(w, "std")], check=True)
+    for n in cases:
+        d = os.path.join(w, "p_" + n); os.makedirs(d)
+        # Both sides use one package name, so a name that leaks into a string cannot hide a break.
+        named = lambda t: re.sub(r"\blab\b", "p_" + n, t)
+        src = path(n, f"{side}.blood")
+        open(os.path.join(d, "main.blood"), "w").write(named(read(src if os.path.exists(src) else path(n, "a.blood"))))
+        pkg = path(n, "package.blood")
+        open(os.path.join(d, "package.blood"), "w").write(named(read(pkg) if os.path.exists(pkg) else 'Package { name: "lab", entry: "lab.main" }\n'))
+        for c in (f"m_{side}.c", "m.c"):
+            if os.path.exists(path(n, c)): shutil.copy(path(n, c), os.path.join(d, "m.c")); break
+        for folder, _, files in os.walk(os.path.join(CASES, n)):
+            for f in files:
+                own = re.fullmatch(r"(.+)_([ab])\.h", f)
+                if not f.endswith(".h") or own and own[2] != side: continue
+                to = os.path.join(d, os.path.relpath(folder, os.path.join(CASES, n))); os.makedirs(to, exist_ok=True)
+                shutil.copy(os.path.join(folder, f), os.path.join(to, own[1] + ".h" if own else f))
+        if side == "b" and n in patched:
+            subprocess.run(["patch", "-s", "-f", "-p0", "-i", path(n, "std.patch")], cwd=w, check=True)
+    members = ", ".join(f'"{m}"' for m in ["std"] + ["p_" + n for n in cases])
+    open(os.path.join(w, "workspace.blood"), "w").write(f"Workspace {{ members: [{members}] }}\n")
+    return w
+
+def call(w, *argv):
+    env = dict(os.environ, BLOOD_CACHE_DIR=w.replace("/ws/", "/cache/"))
+    return subprocess.run([blood, *argv], cwd=w, env=env, capture_output=True, text=True, errors="replace")
+
+def rows_of(p):
+    """The rows of a `blood hash --json` answer, whole hashes and all."""
+    try: return json.loads(p.stdout)["hashes"]
+    except (ValueError, KeyError): return []
+
+def hashes(job):
+    side, cases, tag = job
+    w = space(side, cases, tag)
+    p = call(w, "hash", "--json", *[f"p_{n}.main" for n in cases])
+    got = {r["name"][2:-5]: r["run"] for r in rows_of(p) if r["run"]}
+    if len(got) != len(cases): sys.exit(f"blood hash failed on side {side}:\n{(p.stdout + p.stderr)[-3000:]}")
+    got = {n: [c] for n, c in got.items()}
+    defs = {n: read(path(n, "def")).split() for n in cases if os.path.exists(path(n, "def"))}
+    if defs:
+        names = {n: f"p_{n}.{d[0] if side == 'a' else d[-1]}" for n, d in defs.items()}
+        q = call(w, "hash", "--defs", "--json", *names.values())
+        rows = {r["name"]: r["def"] for r in rows_of(q) if r["def"]}
+        if set(names.values()) - set(rows): sys.exit(f"blood hash gave no def1 on side {side}:\n{(q.stdout + q.stderr)[-3000:]}")
+        for n in defs: got[n].append(rows[names[n]])
+    if rerun:
+        def run(n):
+            r = call(w, "run", f"p_{n}.main")
+            open(path(n, f"{side}.out"), "w").write(re.sub(rf"\bp_{n}\b", "lab", r.stdout) + f"[exit {r.returncode}]\n")
+        with ThreadPoolExecutor(4) as ex: list(ex.map(run, cases))
+    return side, got
+
+jobs = [(s, plain, "all-") for s in "ab" if plain] + [(s, [n], n + "-") for n in patched for s in "ab"]
+found = {"a": {}, "b": {}}
+with ThreadPoolExecutor(len(jobs)) as ex:
+    for side, got in ex.map(hashes, jobs): found[side].update(got)
+shutil.rmtree(tmp)
+broken, vague, held, alike = [], [], 0, 0
+for n in names:
+    same_hash, same_out = found["a"][n] == found["b"][n], read(path(n, "a.out")) == read(path(n, "b.out"))
+    if same_out: alike, vague = alike + same_hash, vague + [n] * (not same_hash)
+    elif any(x == y for x, y in zip(found["a"][n], found["b"][n])): broken.append(n)
+    else: held += 1
+print(f"{held} pairs behave differently and were told apart, {len(broken)} were not: {' '.join(broken) or 'none'}")
+print(f"{alike} pairs behave alike and share a hash, {len(vague)} do not: {' '.join(vague) or 'none'}")
+sys.exit(1 if broken else 0)

@@ -1,0 +1,48 @@
+#!/bin/bash
+# Show three bugs in unmodified Blood that turned up while making the fork.
+#
+# usage: blood-bugs BLOOD [SOURCE] [derive|import|trim...]
+#
+# BLOOD is any Blood compiler, and SOURCE a checkout of the same release (this one if left out).
+# Everything happens in a temporary folder with its own cache. `trim` expects a Mac.
+set -u
+[ $# -ge 1 ] || { sed -n 2,8p "$0" | cut -c3-; exit 2; }
+B=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); shift
+SRC=$(cd "$(dirname "$0")/../.." && pwd); [ -d "${1:-}/std" ] && { SRC=$(cd "$1" && pwd); shift; }
+T=$(mktemp -d "${TMPDIR:-/tmp}/blood-bugs.XXXXXX"); T=$(cd "$T" && pwd -P); trap 'rm -rf "$T"' EXIT
+
+space() { # NAME: an empty workspace with a package `lab` and its own cache, and go there
+  mkdir -p "$T/$1/lab"; cd "$T/$1" || exit 1; cp -R "$SRC/std" std; export BLOOD_CACHE_DIR=$T/cache-$1
+  echo 'Workspace { members: ["std", "lab"] }' > workspace.blood; echo 'Package { name: "lab", entry: "lab.main" }' > lab/package.blood
+}
+
+derive() { # @derive(Route) writes one arm per error, in the order Blood happened to number them
+  mkdir -p "$T/derive"; cd "$T/derive" || exit 1; cp -R "$SRC/std" std; cp -R "$SRC/pkg" pkg; echo 'Workspace { members: ["std", "pkg/**"] }' > workspace.blood
+  arms() { BLOOD_CACHE_DIR=$T/cache-derive-$1 "$B" show --expanded http.get_titles_by_raw 2>&1; }
+  arms 1 > before
+  { echo 'namespace http'; for i in $(seq 90); do echo "pub fn $(printf 'AMZamz' | cut -c$((i % 6 + 1)))_unrelated$i() -> u64 { $i }"; done; } > pkg/http/aa_unrelated.blood
+  arms 2 > after
+  if ! grep -q 'Taken' before; then echo "the check itself failed: $(head -2 before)"; elif cmp -s before after; then echo "not here: the same code before and after"; else echo "BUG: adding unrelated functions to http changed the code @derive(Route) writes"; diff before after | sed 's/^/    /' | cut -c1-150 | head -${LINES_SHOWN:-12}; fi
+}
+
+import() { # --emit ir leaves out a header that C reads with #import
+  space import; echo 'Package { name: "lab", entry: "lab.main", ffi: Ffi { symbols: ["lab_magic"], common: Link { c_sources: ["m.c"] } } }' > lab/package.blood
+  printf 'namespace lab\n\npub extern service CFoo { fn magic(x: u64) -> u64 = "lab_magic"; }\n\npub fn main() { provide { CFoo } { assert CFoo.magic(1) == 2 } }\n' > lab/main.blood
+  printf '#include <stdint.h>\n#define ONE 1\n' > lab/own.h; printf '#import "own.h"\nuint64_t lab_magic(uint64_t x) { return x + ONE; }\n' > lab/m.c
+  "$B" build --emit ir lab.main -o "$T/ir" > "$T/import.log" 2>&1 || { echo "the check itself failed: $(tail -2 "$T/import.log")"; return; }
+  if find "$T/ir"* -name '*own.h*' | grep -q .; then echo "not here: the header is exported"; else echo "BUG: lab/own.h is missing from what --emit ir wrote:"; find "$T/ir"* -type f ! -name '*.ll' | sed "s|$T/|    |" | head -8; fi
+}
+
+trim() { # only a command that builds holds the cache to its limit
+  space trim; printf 'namespace lab\n\npub fn main() { }\n' > lab/main.blood; export BLOOD_CACHE_MAX_GB=1
+  local old; old=$BLOOD_CACHE_DIR/objs/o$(printf '%064d' 7).o; mkdir -p "$BLOOD_CACHE_DIR/objs"
+  mkfile -n 3g "$old"; touch -t 202601010000 "$old" # 3 GB to Blood, nothing on disk
+  "$B" check lab > /dev/null 2>&1 || { echo "the check itself failed"; return; }
+  [ -e "$old" ] || { echo "not here: \`blood check\` brought the cache under its limit"; return; }
+  "$B" build --dev lab.main -o "$T/trim-main" > /dev/null 2>&1
+  if [ -e "$old" ]; then echo "the check itself failed: a build doesn't trim either"; else echo "BUG: with a 1 GB limit, \`blood check\` leaves 3 GB in the cache. \`blood build\` then removes it"; fi
+}
+
+all="${*:-derive import trim}"
+for n in $all; do ( "$n" > "$T/out-$n" 2>&1 ) & done; wait
+for n in $all; do echo "$n: $(cat "$T/out-$n")"; done

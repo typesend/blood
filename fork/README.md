@@ -1,16 +1,55 @@
-# The cones fork
+# Code identified by what it does
 
-A fork of [Blood](https://github.com/anomalyco/blood) where code is identified by what it does, based on v0.0.26.
+This branch is [Blood](https://github.com/anomalyco/blood) v0.0.26 with one idea added: every function has a hash of what it does, not of what it's called. Everything the fork adds is described here. Blood's own README is [one folder up](../README.md).
 
-- `blood hash NAME|FILE|DIR|PKG...` prints a hash of what code does. Names never enter it. `run1:` covers a function's final code, everything it runs, the runtime and linked C. `code1:` leaves out the last two. `def1:` covers what was written and everything it names, and needs no compiling (`--defs`).
+- [design.md](design.md): what each hash covers, and how each command uses it
+- [limits.md](limits.md): what it gets wrong, can't tell, or hasn't been tried on
+- [checks/](checks): the scripts that try to prove it wrong
+- `attacks/` and `upgrades/`: the programs and package upgrades those scripts use
+
+## What it adds
+
+- `blood hash NAME|FILE|DIR|PKG...` prints a hash of what code does. `run1:` covers a function's final code, everything it runs, the runtime and linked C. `code1:` leaves out the last two. `def1:` covers what was written and everything it names, and needs no compiling (`--defs`).
 - `blood hash --compare REF TARGET...` lists what really changed between a git ref and the working tree, and tells a function's own edit from one further down.
-- `blood pkg` commands keep a hash of every public function in `package-cones.lock`, and list what an upgrade changed. `package.lock` stays as upstream writes it.
-- `blood pkg update` also says what the upgrade means for your own code: which programs and tests it affects, that it affects none, or that it can't tell. `--require-unaffected` puts that in the exit code (0, 4 and 3), so that CI can merge a harmless upgrade by itself. `blood hash --uses` lists what your code uses of its packages.
-- A release build of a program carries its hash. `blood hash --binary FILE NAME` checks it against the source here. A match is a claim, not proof: anyone can write a hash into a file. For proof, rebuild from a new store with the same compiler and compare the bytes. Different bytes do not prove tampering.
-- `blood test` shares passes between checkouts by run hash. `BLOOD_SHARED_VERDICTS` names another folder (`DIR:ro` only reads it), or `0` turns it off.
+- `blood pkg` commands keep a hash of every public function in `package-cones.lock`, and list what an upgrade changed. `package.lock` stays as Blood writes it.
+- `blood pkg update` also says which of your own programs and tests the upgrade affects, that it affects none, or that it can't tell. `--require-unaffected` puts that in the exit code (0, 4 and 3), so that CI can merge a harmless upgrade by itself. `blood hash --uses` lists what your code uses of its packages.
+- `blood test` shares passes between checkouts. `BLOOD_SHARED_VERDICTS` names another folder (`DIR:ro` only reads it), or `0` turns it off.
+- When a test fails, `blood test` says whether the same code passed or failed before, and where. `blood test --flaky` lists the tests that have done both.
+- A release build carries its hash, and `blood hash --binary FILE NAME` checks it against the source. A match is a claim, not proof: anyone can write a hash into a file. For proof, rebuild with the same compiler and compare the bytes.
+- `blood cache limit` sets how much disk the cache may use, and every command keeps to it. `blood cache info` shows what fills it. This one has nothing to do with hashes.
 
-A cone is a function and everything it reaches, as upstream uses the word. The hashes are of cones.
+## Build it
 
-`attacks/` holds pairs of programs written to break the hashes. If a pair prints different things, its run hashes must differ. A case with a `def` file holds a `def1:` to the same rule.
+Blood 0.0.26 is built with Blood 0.0.25. On a Mac with Apple silicon and the Xcode Command Line Tools, in this checkout:
 
-`upgrades/` holds upgrades, some made to look harmless and four from Blood's own history. Where a program behaves differently after one, or C for another platform changed, the answer must not be "unaffected".
+```sh
+mkdir -p /tmp/blood-0.0.25 && cd /tmp/blood-0.0.25
+curl -fsSLO https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz
+echo "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566  blood-0.0.25-macos-arm64.tar.gz" | shasum -a 256 -c
+tar -xzf blood-0.0.25-macos-arm64.tar.gz && cd -
+
+$(find /tmp/blood-0.0.25 -name blood -type f | head -1) build blood.drive.main -o /tmp/blood-hash
+```
+
+That takes one to two minutes. A compiler built this way has no standard library beside it, so run it inside a workspace that has `std`, such as this one:
+
+```sh
+/tmp/blood-hash hash pkg/semver
+```
+
+It hasn't been built or tried on Linux or Windows.
+
+## Repeat the checks
+
+They need Python 3, work in temporary folders, and expect a Mac.
+
+| Command | What it tries | Takes about |
+|---|---|---|
+| `fork/checks/hash-attacks /tmp/blood-hash` | 137 pairs of programs written to get one hash for two behaviours | 20 s |
+| `fork/checks/upgrade-attacks /tmp/blood-hash` | 63 package upgrades, made to look harmless or taken from Blood's history. One needs a commit that isn't in this branch, and is skipped without it | 70 s |
+| `fork/checks/history-checks /tmp/blood-hash` | What `blood test` says about a failing test: flaky, broken by an edit, broken again after an undo | 20 s |
+| `fork/checks/hash-steady /tmp/blood-hash` | Adding unrelated code to packages and to std. No hash may move | 80 s |
+| `fork/checks/hash-mutate /tmp/blood-hash 107` | Random bugs in `csv`. Every broken test must get a new hash, and no shared result may hide a failure. The number is the seed | 2 to 6 min |
+| `fork/checks/blood-bugs /tmp/blood-hash` | Three bugs in Blood itself. Give it an unmodified Blood to see all three | 30 s |
+
+`hash-survive` compares two builds of the fork on two Blood releases, so it needs both.

@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Check the hashes of tests on a real package by breaking it.
+
+usage: hash-mutate BLOOD [SEED [BUGS]]   (BLOOD: a compiler built from this checkout)
+
+Copies std and pkg/csv, then makes one change at a time: random bugs in csv, edits to std
+functions, and a rename. After each it runs the tests and asks for every test's run hash.
+A test that starts failing with an unchanged hash is a miss. So is a function or test whose
+compiled code changed while its definition hash didn't. The number of changed hashes is compared
+with Blood's own per-test hash, which it calls a cone.
+
+Every copy also shares its test passes with the others, as real checkouts do. Each run is
+compared with one that uses no saved result at all; a test whose answer differs is wrong.
+
+When a test fails, Blood may say that the same code passed or failed before. A small package next
+to csv has tests that also read the clock, which Blood never saves. Each such note is held to what
+we saw: the checkout it names must have had that test's exact run hash with that outcome. A test
+that fails twice with nothing changed between must get a note.
+"""
+import json, os, queue, random, re, shutil, signal, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+FORK = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if len(sys.argv) < 2: sys.exit(__doc__)
+blood, seed, bugs = os.path.abspath(sys.argv[1]), int((sys.argv + ["", "1"])[2] or 1), int((sys.argv[3:] or ["16"])[0])
+WORKERS = 8
+tmp = os.path.realpath(tempfile.mkdtemp(prefix="hash-mutate-"))
+spaces = queue.Queue()
+OUTSIDE = r'''namespace outside;
+priv const TEXT: str = "a,b\n\"x,\"\"y\"\"\",2\nlast,3\n"
+priv fn read(s: str) -> Vec<u8> needs { std.sys.Clock } { if std.sys.Clock.now() == 0 { [] } else { std.bytes.of_str(s) } }
+test "count" { provide { std.sys.Clock.Live } { assert csv.count_rows(read(TEXT), csv.Options {})? == 3 } }
+test "strict" { provide { std.sys.Clock.Live } { assert csv.count_rows(read(TEXT), csv.Options { strict_quotes: true, max_fields_per_row: 2 })? == 3 } }
+test "record" {
+    provide { std.sys.Clock.Live } {
+        let rec = csv.OwnedRecord.new()
+        let _ = csv.parse_record(read(TEXT), 4, csv.Options {}, 2, mut rec)?
+        assert rec.len() == 2 && rec.field(0).eq(std.bytes.of_str("x,\"y\"")) && rec.field(1).eq(std.bytes.of_str("2"))
+    }
+}
+test "write" {
+    provide { std.sys.Clock.Live } {
+        let out = std.bytes.Bytes.new()
+        csv.write_field(mut out, read("x,\"y\""), csv.Options {})
+        csv.write_field(mut out, read("plain"), csv.Options {})
+        assert out.to_str()? == "\"x,\"\"y\"\"\"plain"
+    }
+}
+test "bom" { provide { std.sys.Clock.Live } { assert csv.bom_len(read(TEXT)) == 0 && csv.needs_quotes(read("a,b"), csv.Options {}) } }
+'''
+for k in range(WORKERS):
+    w = os.path.join(tmp, "ws", str(k)); os.makedirs(os.path.join(w, "pkg"))
+    subprocess.run(["cp", "-cR", os.path.join(FORK, "std"), w + "/std"], check=True)
+    subprocess.run(["cp", "-cR", os.path.join(FORK, "pkg", "csv"), w + "/pkg/csv"], check=True)
+    os.makedirs(w + "/pkg/outside")
+    open(w + "/pkg/outside/package.blood", "w").write('Package { name: "outside", deps: [Dep { name: "csv" }], caps: [.Clock] }\n')
+    open(w + "/pkg/outside/outside_tests.blood", "w").write(OUTSIDE)
+    open(w + "/workspace.blood", "w").write('Workspace { members: ["std", "pkg/csv", "pkg/outside"] }\n')
+    spaces.put(w)
+src = os.path.join(FORK, "pkg", "csv")
+PKGS = ("pkg/csv", "pkg/outside")
+
+def call(w, *argv, limit=None, **knobs):
+    env = dict(os.environ, BLOOD_CACHE_DIR=os.path.join(tmp, "cache"), BLOOD_CACHE_MAX_GB="off", BLOOD_SHARED_VERDICTS=os.path.join(tmp, "shared"), **{k: v for k, v in knobs.items() if k != "BLOOD_SHARED_VERDICTS"})
+    if "BLOOD_SHARED_VERDICTS" in knobs: env["BLOOD_SHARED_VERDICTS"] = knobs["BLOOD_SHARED_VERDICTS"]
+    p = subprocess.Popen([blood, *argv, "--json"], cwd=w, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", start_new_session=True)
+    try: text = p.communicate(timeout=limit)[0]
+    except subprocess.TimeoutExpired: os.killpg(p.pid, signal.SIGKILL); p.communicate(); return None
+    rows = [json.loads(l) for l in text.splitlines() if l.startswith("{")]
+    return rows[-1] if rows else {}
+
+def stop(r):
+    """How a test ended. One Blood refused to run has no observation, and did not pass."""
+    return (r["observation"] or {"stop": "Refused"})["stop"]
+
+saw = set()  # (checkout, run hash, whether it passed), for every test that a sharing run ran
+notes = []  # (test, its run hash, checkout, whether it passed there), as Blood said
+silent = []  # tests that failed twice with nothing changed, and got no note
+tells = "--flaky" in subprocess.run([blood, "help", "test"], capture_output=True, text=True).stdout
+if not tells: print("this Blood gives no notes about what the same code did before, so those aren't checked")
+
+late = {}  # test name -> how often it needed the extra minute
+def run(w, **knobs):
+    """The csv tests, those that needed more time, and whether some were given up on. One that ran
+    out of time gets a minute more, as a busy computer looks the same as a bug that never ends; one
+    that still doesn't finish counts as failing. A random test gets the minute for each of its 8
+    inputs, so a bug that loops in several would take half an hour: after 100 s they count as is."""
+    t = call(w, "test", *PKGS, "--timeout", "10", **knobs)
+    slow = {r["name"] for r in t.get("choices", []) if stop(r) == "Timeout"}
+    if not slow: return t, set(), False
+    again = call(w, "test", *PKGS, "--timeout", "60", limit=100, **knobs)
+    if again is None: return t, set(), True
+    return again, slow - {r["name"] for r in again.get("choices", []) if stop(r) == "Timeout"}, False
+
+def look(w):
+    """Every csv test: did it pass, its hash here, its hash in Blood, and what a shared run said.
+    Then the code and definition hash of every csv function and test."""
+    said, slow, cut = run(w)
+    # Once more for the notes, unless that means waiting for a bug that never ends again.
+    ends = {stop(r) for r in said.get("choices", [])}
+    twice = call(w, "test", *PKGS, "--timeout", "10", limit=100) if tells and ends - {"Complete"} and "Timeout" not in ends else None
+    t, slower, cut_too = run(w, BLOOD_NO_VERDICT_CACHE="1", BLOOD_SHARED_VERDICTS="0")
+    c = call(w, "hash", *PKGS)
+    if not t.get("picked") or not c.get("hashes"): return None
+    for n in slow | slower: late[n] = late.get(n, 0) + 1
+    shared = {r["name"]: (stop(r) == "Complete", r["cached"], stop(r)) for r in said["choices"]}
+    mine = {r["name"]: r["run"] for r in c["hashes"] if r["kind"] == "test"}
+    asked = {r["name"]: r["cases"] for r in said["choices"]}
+    for ran in (said, twice or {}):
+        for r in ran.get("choices", []):
+            code, told = mine[r["name"]], r.get("same_code") or {}
+            if r["observation"] and not r["cached"]: saw.add((w, code, stop(r) == "Complete"))
+            for passed, s in ((True, told.get("passed")), (False, told.get("failed"))):
+                if s: notes.append((r["name"], code, s["checkout"], passed))
+            # A random test that failed is asked about that one input the next time, which has another key.
+            if ran is twice and stop(r) not in ("Complete", "Refused") and r["cases"] == asked[r["name"]] and not told: silent.append((r["name"], code))
+    # Where one was given up on, running out of time says nothing about sharing.
+    said_nothing = {r["name"] for r in (*said["choices"], *t["choices"]) if stop(r) == "Timeout"} if cut or cut_too else set()
+    return {r["name"]: (stop(r) == "Complete", mine[r["name"]], r["cone"], *shared[r["name"]], stop(r)) for r in t["choices"]}, {r["name"]: (r["code"], r["def"]) for r in c["hashes"]}, said_nothing
+
+RULES = [(r" \+ 1\b", " + 2"), (r" - 1\b", " - 0"), (r" <= ", " < "), (r" >= ", " > "), (r" == ", " != "), (r" && ", " || "),
+         (r" < ", " <= "), (r"\btrue\b", "false"), (r"\bfalse\b", "true"), (r"'\"'", "'x'")]
+sites = []
+for f in sorted(os.listdir(src)):
+    if not f.endswith(".blood") or "test" in f or f == "package.blood": continue
+    t = open(os.path.join(src, f)).read()
+    for a, b in RULES:
+        for m in re.finditer(a, t):
+            line = t[t.rfind("\n", 0, m.start()) + 1:t.find("\n", m.start())]
+            if not line.strip().startswith("//") and "fn " not in line:
+                sites.append((f"{f}:{t.count(chr(10), 0, m.start()) + 1} {m[0].strip()} -> {b.strip()}", "pkg/csv/" + f, [(m.start(), m.end(), b)]))
+# Some random changes are refused by the type checker, so draw more than are needed.
+random.seed(seed); picks = [("bug", *s) for s in random.sample(sites, min(len(sites), bugs + 4))]
+PROBE = "    let _edit_probe: u64 = std.u64.black_box(7u64)\n"
+for f, pat in (("std/text/case.blood", r"pub fn std\.text\.is_ascii_digit\([^)]*\) -> bool \{\n"), ("std/vec.blood", r"pub fn std\.Vec\.push<T: \?Discard>\([^\n]*\{\n"),
+               ("std/bytes.blood", r"pub fn std\.bytes\.eq\([^\n]*\{\n"), ("std/bigint.blood", r"pub fn [^\n]*\{\n"), ("std/json/parse.blood", r"fn [^\n]*\{\n"), ("std/sys.blood", r"fn [^\n]*\{\n")):
+    m = re.search(pat, open(os.path.join(FORK, f)).read())
+    if m: picks.append(("std", m[0].strip()[:48], f, [(m.end(), m.end(), PROBE)]))
+grammar = open(os.path.join(src, "csv.blood")).read()
+label = re.search(r"^priv fn (\w+)\(", grammar, re.M)[1]
+# Two that break tests of the package that reads the clock. Last, so each lands where those passed before.
+for old, new in (("opts.quote) < field.len", "opts.quote) > field.len"), ("{ 3 } else { 0 }", "{ 0 } else { 3 }")):
+    at = grammar.index(old); picks.append(("aimed", f"csv.blood: {old} -> {new}", "pkg/csv/csv.blood", [(at, at + len(old), new)]))
+picks.insert(-2, ("rename", f"{label} -> {label}_renamed", None, label))
+
+def one(pick):
+    kind, name, f, edits = pick
+    w = spaces.get(); saved = {}
+    try:
+        if kind == "rename":
+            for g in os.listdir(w + "/pkg/csv"):
+                p = f"{w}/pkg/csv/{g}"; t = open(p).read(); new = re.sub(rf"\b{edits}\b", edits + "_renamed", t)
+                if new != t: saved[p] = t; open(p, "w").write(new)
+        else:
+            p = f"{w}/{f}"; t = open(p).read(); saved[p] = t
+            for s, e, b in edits: t = t[:s] + b + t[e:]
+            open(p, "w").write(t)
+        return kind, name, look(w)
+    finally:
+        for p, t in saved.items(): open(p, "w").write(t)
+        spaces.put(w)
+
+w = spaces.get(); base = look(w); spaces.put(w)
+if not base: sys.exit("the unchanged package does not run")
+base, code, _ = base
+print(f"{len(base)} csv tests, {len({v[1] for v in base.values()})} distinct hashes")
+missed = done = failures = wrong = reused = stale = recompiled = 0
+total = {"bug": [0, 0, 0], "std": [0, 0, 0], "rename": [0, 0, 0], "aimed": [0, 0, 0]}
+with ThreadPoolExecutor(WORKERS) as ex:
+    for kind, name, now in ex.map(one, picks):
+        if not now or (kind == "bug" and done >= bugs): continue
+        now, code_now, unsure = now
+        done += kind == "bug"
+        other = [n for n in code if n in code_now and code_now[n][0] != code[n][0]]
+        same = [n for n in other if code_now[n][1] == code[n][1]]
+        recompiled += len(other); stale += len(same)
+        bad = [n for n in base if base[n][0] and not now[n][0]]
+        miss = [n for n in bad if now[n][1] == base[n][1]]
+        mine, theirs = ({n for n in base if now[n][k] != base[n][k]} for k in (1, 2))
+        missed += len(miss); failures += len(bad)
+        lies = [n for n in base if now[n][0] != now[n][3] and n not in unsure]
+        wrong += len(lies); kept = sum(now[n][4] for n in base); reused += kept
+        for i, x in enumerate((1, len(mine), len(theirs))): total[kind][i] += x
+        print(f"{kind:6} {name[:52]:52} fail {len(bad):2}  missed {len(miss)}  wrong {len(lies)}  reused {kept:2}  changed {len(mine):2}  in Blood {len(theirs):2}" + ("" if mine == theirs else f"  only here {len(mine - theirs)}, only Blood {len(theirs - mine)}"))
+        if same: print(f"       other code and the same definition hash: {', '.join(same[:6])}")
+        for n in sorted({*miss, *lies}): print(f"       {n}: {now[n][6]} with nothing saved, {now[n][5]} {'from a saved result' if now[n][4] else 'run again'} with sharing")
+false = [n for n in notes if (n[2], n[1], n[3]) not in saw]
+for name, code, where, passed in false[:12]: print(f"       {name}: said that {code[:17]} {'passed' if passed else 'failed'} in {os.path.basename(where)}, where it didn't")
+for name, code in silent[:12]: print(f"       {name}: failed twice as {code[:17]} and got no note")
+shutil.rmtree(tmp)
+print(f"\n{done} bugs broke {failures} tests; {missed} misses; {wrong} wrong answers from shared results, {reused} reused")
+print(f"{len(notes)} notes that the same code passed or failed before, {len(false)} of them false; {len(silent)} missing")
+print(f"compiled code changed {recompiled} times; {stale} of them with the same definition hash")
+for n, times in sorted(late.items()): print(f"needed more than 10 s in {times} runs, then finished: {n}")
+for k, (n, a, b) in total.items(): print(f"{k}: {n} changes, {a} hashes changed here, {b} in Blood, of {n * len(base)}")
+sys.exit(1 if missed or wrong or stale or false or silent else 0)

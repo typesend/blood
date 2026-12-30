@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Check what `blood pkg update` says an upgrade means, against upgrades made to fool it and real ones.
+
+usage: upgrade-attacks BLOOD [-v] [NAME...]   (BLOOD: a compiler built from this checkout)
+
+Each fork/upgrades/NAME.txt holds a workspace and two versions, a and b, of the packages it uses.
+Every program of the workspace is run with both. If any behaves differently or no longer builds, the
+answer must not be "unaffected", and it must be the one the file expects. Where it is, the programs
+must have the same run hash with both. -v prints each answer.
+
+The compiler gets a standard library made here from the fork's `std`, and nothing of BLOOD_* that is
+set outside. BLOOD_JOBS=N runs N cases at once. The cases about other platforms expect a Mac.
+
+A file starts with `key: value` lines: `want` (the answer), `why` (what the pair is for), and any of
+`says` (text the answer has to have), `program NAME` (the answer for one), `quiet: yes` when the
+programs can't show the change, `unhashed: yes` when they have no run hash, `fresh: yes` to empty the
+package cache before the upgrade, as on a new CI runner, and `real: OLD NEW` for two commits of
+Blood's own history, with `package: NAME PATH` for each package used from there.
+
+Then come files, each under `-- PATH --`, or `-- PATH a --` for one version alone. `app/` and
+`workspace.blood` are the workspace, where a version b is an edit made before the upgrade. Everything
+else is one repository of packages. The content of a `.a` file is C to compile into it. PKG(name) in
+a manifest is a dependency on one of them, REPO the address of their repository, and the tags `one`
+and `two` are its versions a and b.
+"""
+import json, os, re, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+FORK = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+CASES = os.path.join(FORK, "fork", "upgrades")
+args = [a for a in sys.argv[1:] if a != "-v"]
+if not args: sys.exit(__doc__)
+blood, loud = os.path.abspath(args[0]), "-v" in sys.argv
+names = args[1:] or sorted(f[:-4] for f in os.listdir(CASES) if f.endswith(".txt"))
+tmp = os.path.realpath(tempfile.mkdtemp(prefix="upgrade-attacks-"))
+EXIT = {"unaffected": 0, "unknown": 3, "affected": 4}
+clean = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_")}
+# One thread in each of many cases gets more done than many threads in a few.
+workers = int(os.environ.get("BLOOD_JOBS") or os.cpu_count() or 4)
+clean.update(BLOOD_PKG_ALLOW_LOCAL="1", BLOOD_JOBS="1")
+
+def run(*argv, cwd, env=None):
+    return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, errors="replace")
+
+def must(*argv, cwd):
+    p = run(*argv, cwd=cwd)
+    if p.returncode: raise RuntimeError(f"{' '.join(argv)}: {(p.stdout + p.stderr)[-1500:]}")
+    return p.stdout
+
+def read_case(name):
+    head, files, at = {}, [], None
+    for line in open(os.path.join(CASES, name + ".txt")):
+        m = re.fullmatch(r"-- (\S+)(?: ([ab]))? --\n", line)
+        if m: at = [m[1], m[2], ""]; files.append(at)
+        elif at: at[2] += line
+        elif line.strip():
+            key, _, value = line.partition(":")
+            head.setdefault(key.strip(), []).append(value.strip())
+    return head, files
+
+def put(root, path, text, dep):
+    to = os.path.join(root, path); os.makedirs(os.path.dirname(to), exist_ok=True)
+    if path.endswith(".a"):
+        open(to + ".c", "w").write(text)
+        must("cc", "-c", to + ".c", "-o", to + ".o", cwd=root); must("ar", "rcs", to, to + ".o", cwd=root)
+        os.remove(to + ".c"); os.remove(to + ".o")
+    else: open(to, "w").write(re.sub(r"PKG\(([\w.]+)(?:, ([^)]*))?\)", dep, text))
+
+def commit(repo, side):
+    must("git", "add", "-A", cwd=repo)
+    must("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", side, cwd=repo)
+
+def try_one(name):
+    head, files = read_case(name)
+    home = os.path.join(tmp, name); app, repo = os.path.join(home, "ws"), os.path.join(home, "repo")
+    os.makedirs(app)
+    paths, branch = {}, "up"
+    if "real" in head:
+        old, new = head["real"][0].split()
+        # One for all, with a branch for each case: Blood keeps a copy of every repository it reads.
+        repo, branch = os.path.join(tmp, "blood.git"), name
+        if any(run("git", "cat-file", "-e", c + "^{commit}", cwd=repo).returncode for c in (old, new)): return name, "skipped", [f"this copy of Blood's history has no {old} or {new}"]
+        paths = dict(p.split() for p in head["package"])
+        move = lambda side: must("git", "update-ref", "refs/heads/" + branch, must("git", "rev-parse", new if side == "b" else old, cwd=repo).strip(), cwd=repo)
+    else:
+        must("git", "init", "-q", "-b", "up", repo, cwd=home)
+        def move(side):
+            for d in os.listdir(repo):
+                if d == "workspace.blood": os.remove(os.path.join(repo, d))
+                elif d != ".git": shutil.rmtree(os.path.join(repo, d))
+            for path, only, text in files:
+                if path.startswith("app/") or path == "workspace.blood" or only not in (None, side): continue
+                put(repo, path, text, lambda m: 'Dep { name: "%s"%s }' % (m[1], ", " + m[2] if m[2] else ""))
+            made = sorted(d for d in os.listdir(repo) if d != ".git")
+            put(repo, "workspace.blood", "Workspace { members: [%s] }\n" % ", ".join('"%s"' % d for d in made), "")
+            for d in made:
+                if not os.path.exists(os.path.join(repo, d, "package.blood")): put(repo, d + "/package.blood", 'Package { name: "%s" }\n' % d, "")
+            commit(repo, side); must("git", "tag", "-f", {"a": "one", "b": "two"}[side], cwd=repo)
+    dep = lambda m: 'Dep { name: "%s", source: .Git { url: "file://%s", branch: "%s", path: "%s" }%s }' % (m[1], repo, branch, paths.get(m[1], m[1]), ", " + m[2] if m[2] else "")
+    if not any(f[0] == "app/package.blood" for f in files): files.append(["app/package.blood", None, 'Package { name: "app", deps: [PKG(p)] }\n'])
+    if not any(f[0] == "workspace.blood" for f in files): files.append(["workspace.blood", None, 'Workspace { members: ["app"] }\n'])
+    # An empty workspace.blood stands for a package that is in none.
+    alone = any(f[0] == "workspace.blood" and not f[2].strip() for f in files)
+    def lay_out(side):
+        for path, only, text in files:
+            text = text.replace("REPO", "file://" + repo)
+            if only not in (None, side): continue
+            if path.startswith("app/"): put(app, path[4:] if alone else path, text, dep)
+            elif path == "workspace.blood" and not alone: put(app, path, text, dep)
+    lay_out("a")
+    # Compiled parts of std are the same for all, so the cases share a cache, as checkouts do.
+    env = dict(clean, BLOOD_CACHE_DIR=os.path.join(home if "fresh" in head else tmp, "cache"))
+
+    programs = [ns + ".main" for path, only, text in files if path.startswith("app/") and path.endswith(".blood")
+                for ns in re.findall(r"^namespace ([\w.]+)(?:(?!^namespace ).)*?^pub fn main\(", text, re.M | re.S)]
+
+    def behaviour(app):
+        """What each program of the workspace at `app` does, and what a build says when there is none."""
+        out = {}
+        for n in programs:
+            p = run(blood, "run", n, cwd=app, env=env)
+            out[n] = re.sub(r"0x[0-9a-f]+|\b\d+(\.\d+)? ?ms\b", "", p.stdout + p.stderr) + f"[exit {p.returncode}]"
+        return out
+
+    def compiled(app):
+        """The run hash of each program that has one."""
+        run(blood, "check", cwd=app, env=env)  # what comes after a check is spared most of the work on std
+        try: return {r["name"]: r["run"] for r in json.loads(run(blood, "hash", "--json", *programs, cwd=app, env=env).stdout)["hashes"]}
+        except (ValueError, KeyError): return {}
+
+    move("a")
+    # With no standard library to be found it writes no `package-cones.lock`. Nothing here looks at that,
+    # and hashing for it would take a quarter of the time.
+    p = run(blood, "pkg", "lock", cwd=app, env=dict(env, BLOOD_STD_STORE=os.path.join(home, "none")))
+    if p.returncode: raise RuntimeError("the first lock failed: " + (p.stdout + p.stderr)[-1500:])
+    before = behaviour(app)
+    # The upgrade happens in a copy, so that each side has a store of its own.
+    first, app = app, app + "-b"
+    must("cp", "-R", first, app, cwd=home)
+    move("b"); lay_out("b")
+    if "fresh" in head: run("chmod", "-R", "u+w", os.path.join(home, "cache"), cwd=home); shutil.rmtree(os.path.join(home, "cache"))
+    p = run(blood, "--json", "pkg", "update", "--require-unaffected", cwd=app, env=env)
+    try: effect = json.loads(p.stdout)["effect"]
+    except (ValueError, KeyError): raise RuntimeError("no answer: " + (p.stdout + p.stderr)[-1500:])
+    after = behaviour(app)
+    got, wrong = effect["verdict"], []
+    differ = [n for n in before if before[n] != after[n]]
+    # Unaffected on this machine, whatever another platform makes of the whole answer.
+    if effect.get("on_target", got) == "unaffected":
+        if differ: wrong.append(f"FOOLED: {', '.join(differ)} behaves differently")
+        was, now = compiled(first), compiled(app)
+        if programs and not (was and now) and "unhashed" not in head: wrong.append("its programs have no run hash to compare")
+        other = [n for n in was if was[n] and now.get(n) and was[n] != now[n]]
+        if other: wrong.append(f"FOOLED: {', '.join(other)} compiles to something else")
+    if got != head["want"][0]: wrong.append(f"said {got}, expected {head['want'][0]}")
+    if p.returncode != EXIT.get(got): wrong.append(f"exit {p.returncode} for {got}")
+    if head["want"][0] == "affected" and not differ and "quiet" not in head: wrong.append("the pair shows nothing: its programs behave alike")
+    said = json.dumps(effect)
+    for text in head.get("says", []):
+        if text not in said: wrong.append(f"doesn't say {text!r}")
+    each = {r["name"]: r["bearing"] for r in effect["programs"] + effect["tests"] + effect["others"]}
+    for key in head:
+        if key.startswith("program ") and each.get(key[8:], "unaffected") != head[key][0]: wrong.append(f"{key[8:]} is {each.get(key[8:])}, expected {head[key][0]}")
+    # Not its run hash: that also covers the C of its test dependencies.
+    for n in differ:
+        if each and each.get(n) == "unaffected": wrong.append(f"FOOLED about {n}")
+    if wrong or loud: wrong.append(said[:3000] if wrong else ""); wrong.append("\n".join(f"  {n}: {before[n][-300:]!r} -> {after[n][-300:]!r}" for n in before))
+    return name, "wrong" if any(w and not w.startswith(("{", "  ")) for w in wrong) else "right", [w for w in wrong if w]
+
+def standard_library():
+    to = os.path.join(tmp, "std-store")
+    p = run(blood, "build", "--std-store", to, cwd=FORK, env=dict(clean, BLOOD_JOBS=str(os.cpu_count() or 4), BLOOD_CACHE_DIR=os.path.join(tmp, "std-cache")))
+    if p.returncode: sys.exit("no standard library: " + (p.stdout + p.stderr)[-1500:])
+    clean["BLOOD_STD_STORE"] = to
+
+def history():
+    """A repository with Blood's own objects and no branches yet."""
+    at = os.path.join(tmp, "blood.git")
+    must("git", "init", "-q", "--bare", at, cwd=tmp)
+    open(os.path.join(at, "objects", "info", "alternates"), "w").write(os.path.join(must("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=FORK).strip(), "objects") + "\n")
+
+def safe(name):
+    try: return try_one(name)
+    except Exception as e: return name, "wrong", [str(e)]
+    finally: shutil.rmtree(os.path.join(tmp, name), ignore_errors=True)
+
+standard_library()
+history()
+# The slow ones first, so that none is left running alone.
+names.sort(key=lambda n: (not n.startswith("real-"), n))
+count = {"right": 0, "wrong": 0, "skipped": 0}
+with ThreadPoolExecutor(workers) as ex:
+    for name, result, notes in ex.map(safe, names):
+        count[result] += 1
+        if result != "right" or loud: print(f"{result}: {name}"); [print("   ", n) for n in notes]
+shutil.rmtree(tmp, ignore_errors=True)
+print(f"{count['right']} upgrades answered right, {count['wrong']} wrong, {count['skipped']} skipped")
+sys.exit(1 if count["wrong"] else 0)
