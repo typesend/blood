@@ -4,7 +4,7 @@ namespace blood.drive;
 /// The build flags that change the bytes of the output, whether the command line or the environment
 /// asked for them.
 priv fn cone_record_flags(cmd: Command) -> str needs { std.os.Libc } {
-    let .Build { kind, symbols, strip_blame, sanitizer, lto, pgo, opt, .. } = cmd else { return "" }
+    let .Build { kind, symbols, strip_blame, sanitizer, lto, pgo, opt, wasm_stack_size, .. } = cmd else { return "" }
     let out = "--release"
     if opt is .Some(level) {
         let flag = blood.drive_core.opt_level_clang_flag(level)
@@ -28,6 +28,7 @@ priv fn cone_record_flags(cmd: Command) -> str needs { std.os.Libc } {
     if symbols || blood.drive_core.env_is_one("BLOOD_KEEP_SYMS") { out.push(" --symbols") }
     if strip_blame { out.push(" --strip-blame") }
     if kind is .HostExport { out.push(" --export-rt") }
+    if wasm_stack_size is .Some(bytes) { out.push(" --wasm-stack-size $bytes") }
     out
 }
 
