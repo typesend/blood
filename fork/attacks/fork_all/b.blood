@@ -1,0 +1,8 @@
+namespace lab
+
+fn slow(x: u64) -> u64 { x + 1 }
+fn quick(x: u64) -> u64 { x + 2 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (a, b) = provide { std.tasks.PoolTasks } { all { quick(1), slow(1) } }
+    std.sys.Stdio.write_out("$a $b\n")?
+}

@@ -1,0 +1,16 @@
+want: affected
+why: the default of an argument of an operation changed, and the program leaves the argument out
+-- app/lib.blood --
+namespace app
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = provide { p.Plain } { p.Adder.add(1) }
+    std.sys.Stdio.write_out("$n\n")?
+}
+-- p/lib.blood a --
+namespace p
+pub service Adder { fn add(n: u64, by: u64 = 1) -> u64; }
+pub layer Plain: Adder { fn add(n: u64, by: u64) -> u64 { n + by } }
+-- p/lib.blood b --
+namespace p
+pub service Adder { fn add(n: u64, by: u64 = 2) -> u64; }
+pub layer Plain: Adder { fn add(n: u64, by: u64) -> u64 { n + by } }

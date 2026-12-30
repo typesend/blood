@@ -1,0 +1,9 @@
+namespace lab
+
+fn plus(x: u64) -> u64 { x + 1 }
+fn down(x: u64) -> u64 { x * 3 }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let amount = 5u64
+    let sum = provide { std.tasks.PoolTasks } { scope { let job = fork { plus(amount) }; std.tasks.Task.join_ok(move job) } }
+    std.sys.Stdio.write_out("$sum\n")?
+}
