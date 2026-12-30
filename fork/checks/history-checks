@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Check what `blood test` says about the code of a failing test, on small programs.
+
+usage: history-checks BLOOD   (BLOOD: a compiler built from this checkout)
+
+Two checkouts share one cache. In them a test fails one time in five, another fails because a
+file it reads was edited, and others are broken by an edit to code, or by the same edit twice. Each line says what Blood had
+to say, or not to say, and whether it did. The hashes themselves are checked by `hash-mutate`.
+"""
+import json, os, re, shutil, subprocess, sys, tempfile, time
+
+FORK = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if len(sys.argv) != 2: sys.exit(__doc__)
+blood = os.path.abspath(sys.argv[1])
+tmp = os.path.realpath(tempfile.mkdtemp(prefix="history-checks-"))
+turn, fixture, cache, team = (os.path.join(tmp, n) for n in ("turn", "fixture", "cache", "team"))
+write = lambda p, t: open(p, "w").write(t)
+files = lambda *under: [os.path.join(d, n) for top in under for d, _, names in os.walk(top) for n in names]
+CODE = '''namespace app;
+pub fn double(x: u64) -> u64 { x * 2 }
+priv fn number(path: str) -> u64 needs { std.sys.Fs } { std.num.parse_u64((std.sys.Fs.read_text(path) ?? "").trim()) ?? 0 }
+test "one in five" { provide { std.sys.SystemFs } { assert number("TURN") % 5 != 3 } }
+test "fixture" { provide { std.sys.SystemFs } { assert number("FIXTURE") == 1 } }
+test "pure" { assert double(2) == 4 }
+test "both" { provide { std.sys.SystemFs } { assert double(number("TURN") + 1) % 2 == 0 && double(1) == 2 } }
+'''.replace("TURN", turn).replace("FIXTURE", fixture)
+
+def checkout(name):
+    w = os.path.join(tmp, name); os.makedirs(w + "/app")
+    write(w + "/workspace.blood", 'Workspace { members: ["app"] }\n'); write(w + "/app/package.blood", 'Package { name: "app" }\n')
+    write(w + "/app/lib.blood", CODE)
+    return w
+
+std = os.path.join(tmp, "std-store")
+env = dict(os.environ, BLOOD_CACHE_DIR=cache, BLOOD_SHARED_VERDICTS="")
+p = subprocess.run([blood, "build", "--std-store", std], cwd=FORK, env=dict(env, BLOOD_CACHE_DIR=tmp + "/std-cache"), capture_output=True, text=True)
+if p.returncode: sys.exit("no standard library: " + (p.stdout + p.stderr)[-1500:])
+env["BLOOD_STD_STORE"] = std
+
+def blood_test(w, *argv, **knobs):
+    p = subprocess.run([blood, "test", *(argv or ("app",)), "--json"], cwd=w, env=dict(env, **knobs), capture_output=True, text=True)
+    r = json.loads([l for l in p.stdout.splitlines() if l.startswith("{")][-1])
+    r["exit"] = p.returncode
+    return r
+
+def one(r, name):
+    """How the test ended, what was said of its code, and whether it ran."""
+    c = next(c for c in r["choices"] if c["name"].startswith("app." + name))
+    return (c["observation"] or {}).get("stop"), c.get("same_code") or {}, not c["cached"]
+
+wrong = 0
+def check(what, ok, got=""):
+    global wrong
+    wrong += not ok
+    print(f"{'ok   ' if ok else 'WRONG'} {what}" + ("" if ok else f": {got}"))
+
+CLEARED = re.compile("No edit is|[Nn]othing (edited|that differs)")
+UNLESS = "Unless it passed in between, "
+a, b = checkout("a"), checkout("b")
+write(turn, "0"); write(fixture, "1")
+
+told = []
+for n in range(10):
+    write(turn, str(n)); r = blood_test(a); told.append((one(r, "one"), r["exit"]))
+ends = [t[0][0] for t in told]
+check("a test fails one time in five", ends == ["Failed" if n % 5 == 3 else "Complete" for n in range(10)], ends)
+check("the failure says that the same code passed here", (told[3][0][1].get("passed") or {}).get("checkout") == a, told[3])
+check("the pass after it says that the same code failed here", (told[4][0][1].get("failed") or {}).get("checkout") == a, told[4])
+check("the next failure says both", all((told[8][0][1].get(k) or {}).get("checkout") == a for k in ("passed", "failed")), told[8])
+check("it is still a failure: exit code 1, and 0 when it passes", [t[1] for t in told] == [1 if n % 5 == 3 else 0 for n in range(10)], [t[1] for t in told])
+listed = blood_test(a, "--flaky").get("tests", [])
+check("`--flaky` lists that test and no other", [t["name"] for t in listed] == ["app.one in five"], listed)
+
+write(fixture, "2"); end, said, _ = one(blood_test(a), "fixture")
+check("a test that fails because of an edited file is not cleared of it", end == "Failed" and said.get("code_is_all") is False and not CLEARED.search(said["note"]) and "edit to a file it reads can still be the cause" in said["note"], said)
+write(fixture, "1")
+
+write(a + "/app/lib.blood", CODE.replace("x * 2", "x * 3")); r = blood_test(a)
+check("a test broken by an edit gets no note, remembered or not", all(one(r, n)[0] == "Failed" and not one(r, n)[1] for n in ("pure", "both")), r["choices"])
+write(a + "/app/lib.blood", CODE.replace("x * 2", "x * 3") + "pub fn unused() -> u64 { 7 }\n"); r = blood_test(a)
+check("after an edit it doesn't reach, it already failed", all((one(r, n)[1].get("failed") or {}).get("checkout") == a for n in ("pure", "both")) and CLEARED.search(one(r, "pure")[1]["note"]) and not CLEARED.search(one(r, "both")[1]["note"]), r["choices"])
+
+# Undone, and broken again the same way: now the edit is the cause, though the code is an old failure's.
+def back(w, code, **knobs): write(w + "/app/lib.blood", code); return blood_test(w, **knobs)
+d, broken = checkout("d"), CODE.replace("x * 2", "x * 9").replace("== 4", "== 4 && double(3) == 6")
+fine = broken.replace("x * 9", "x * 2")
+back(d, fine); back(d, broken); replayed = back(d, fine); r = back(d, broken); end, said, _ = one(r, "pure")
+check("broken again after an undo whose pass was replayed: the edit isn't cleared", not one(replayed, "pure")[2] and end == "Failed" and (said.get("failed") or {}).get("checkout") == d and UNLESS in said["note"], said)
+time.sleep(1.1); back(d, fine, BLOOD_NO_VERDICT_CACHE="1"); time.sleep(1.1); r = back(d, broken)
+check("and after one that ran: the pass is named, and the edit can be the cause", all((one(r, n)[1].get("other_code_passed") or {}).get("checkout") == d and "an edit can be the cause" in one(r, n)[1]["note"] and not CLEARED.search(one(r, n)[1]["note"]) for n in ("pure", "both")), r["choices"])
+
+# The same break in the other checkout, with the tests and the function called something else.
+write(b + "/app/lib.blood", CODE.replace("x * 2", "x * 3").replace("double", "twice").replace('test "pure"', 'test "pure too"').replace('test "both"', 'test "both too"')); r = blood_test(b)
+check("another checkout recognises the failure under other names", all((one(r, n)[1].get("failed") or {}).get("checkout") == a for n in ("pure", "both")), r["choices"])
+write(b + "/app/lib.blood", CODE.replace("x * 2", "x * 4")); r = blood_test(b)
+check("and has nothing to say about another break", not one(r, "pure")[1] and not one(r, "both")[1], r["choices"])
+write(a + "/app/lib.blood", CODE); fixed = blood_test(a); r = blood_test(checkout("c"))
+check("once fixed, a new checkout gets the pass without running the test", fixed["exit"] == r["exit"] == 0 and not one(r, "pure")[2] and one(r, "both")[2], r["choices"])
+
+for k in range(3): write(a + "/app/lib.blood", CODE.replace("x * 2", f"x * {5 + k}")); blood_test(a, BLOOD_SHARED_VERDICTS=team)
+write(a + "/app/lib.blood", CODE); blood_test(a, BLOOD_SHARED_VERDICTS=team, BLOOD_NO_VERDICT_CACHE="1")
+shared = files(cache + "/v1/cones", team)
+check("a team's folder holds passes and no path of a checkout", files(team) and all(re.fullmatch("[0-9a-f]{64}", os.path.basename(f)) and tmp.encode() not in open(f, "rb").read() for f in shared), shared)
+
+write(turn, "3"); blood_test(a)
+history = (cache + "/v1/test-passes", cache + "/v1/test-failures")
+kept = files(*history)
+for f in kept: write(f, "not what belongs here")
+r = blood_test(a); end, said, ran = one(r, "one")
+check("damaged files only cost the note", kept and end == "Failed" and ran and not said and r["exit"] == 1, said)
+subprocess.run([blood, "cache", "prune", "--max-gb", "0"], cwd=a, env=env, stdout=subprocess.DEVNULL)
+left = files(*history)
+check("`cache prune` removes what is kept", kept and not left, left)
+off = [one(blood_test(a, BLOOD_SHARED_VERDICTS="0"), "one")[1] for _ in range(2)]
+check("with sharing off nothing is said or kept", off == [{}, {}] and not files(*history), off)
+shutil.rmtree(tmp)
+print(f"\n{wrong} wrong")
+sys.exit(1 if wrong else 0)

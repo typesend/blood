@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Check that hashes don't depend on what else is in the store.
+
+usage: hash-steady BLOOD [PACKAGE...]   (BLOOD: a compiler built from this checkout)
+
+Hashes each package, then again with unrelated functions, types and tests added to it, and to std.
+Where run hashes are compared, three of those tests need runtime that Blood adds only to some
+programs: they fork a task, draw their inputs, and hold a type that contains itself.
+Blood numbers definitions as it meets them, so that shifts its numbers and changes no code.
+Any hash that moves is wrong: definition hashes for every package, run hashes for the small ones.
+Except where Blood itself writes other code: see DERIVED.
+"""
+import json, os, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+FORK = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if len(sys.argv) < 2: sys.exit(__doc__)
+blood = os.path.abspath(sys.argv[1])
+names = sys.argv[2:] or ["csv", "semver", "regex", "tls", "http"]
+SMALL = {"csv", "semver"}  # run hashes need a compile, so only for these
+# `@derive(Route)` and `@derive(Api)` write one arm per error in the order Blood numbered them, so
+# their code, and the compiled program, really do change. Unmodified Blood 0.0.26 and 0.0.27 do the same.
+DERIVED = {"http.Route_for_get_titles_by_raw", "http.titled", "http.an app's error answers with the status its own impl states", "http.the std errors keep the statuses they had",
+           *(f"http.{api}.Http.{part}" for api in ("ApiExtras", "ApiR2Checks") for part in ("ApiTable_for_Routes", "App", "contract", "handle")),
+           "http.derive(http.Api) Extras Client omits RequestHead and sends explicit body",
+           "http.derive(http.Api) R2: Spool clamps to Config.max_body, redacts 400 values, tuple err, wildcard leading /, App param prefix",
+           "http.derive(http.Api) supports bare cookie flag, implicit last_wins, RequestHead, With<()>, multi-error, and @http.body"}
+tmp = os.path.realpath(tempfile.mkdtemp(prefix="hash-steady-"))
+BESIDE = '''pub enum A_hs_tree { Leaf, Node { left: A_hs_tree, right: A_hs_tree } }
+priv fn A_hs_build(d: u64) -> A_hs_tree { if d == 0 { A_hs_tree.Leaf } else { A_hs_tree.Node { left: A_hs_build(d - 1), right: A_hs_build(d - 1) } } }
+priv fn A_hs_count(t: A_hs_tree) -> u64 { match t { .Leaf => 1, .Node { left, right } => A_hs_count(left) + A_hs_count(right) } }
+test "a_hs_tree" { assert A_hs_count(A_hs_build(4)) == 16 }
+test "a_hs_fork" { let got = provide { std.tasks.PoolTasks } { scope { let t = fork { A_hs_count(A_hs_build(2)) }; std.tasks.Task.join_ok(move t) } }; assert got == 4 }
+test "a_hs_draw" (seed: u64, mut t: std.Tape) { let x = t.pick(100) + seed; assert x + x == x * 2 }'''
+known = os.listdir(os.path.join(FORK, "pkg"))
+
+def pad(space, n):
+    """Names that sort first, last and between, so every number after them shifts by a different amount."""
+    out = [f"namespace {space}\n"]
+    for i in range(n):
+        out.append(f"pub fn {'AMZamz'[i % 6]}_hs_pad{i}() -> u64 {{ {i} }}")
+        if i % 7 == 0: out.append(f"pub struct {'AMZ'[i % 3]}_hs_type{i} {{}}")
+    if space in SMALL: out.append(BESIDE)
+    return "\n".join(out) + "\n"
+
+def hashes(pkg, tag, defs):
+    top = os.path.join(tmp, f"{pkg}-{tag}-{'def' if defs else 'run'}"); w = top + "/ws"; os.makedirs(w + "/pkg")
+    subprocess.run(["cp", "-cR", FORK + "/std", w + "/std"], check=True)
+    # Every package comes along, as one may need another. Only the one asked for is hashed.
+    subprocess.run(["cp", "-cR", *[f"{FORK}/pkg/{k}" for k in known], w + "/pkg/"], check=True)
+    open(w + "/workspace.blood", "w").write('Workspace { members: ["std", "pkg/**"] }\n')
+    if tag != "plain": open(f"{w}/pkg/{pkg}/aa_hs_pad.blood", "w").write(pad(pkg, int(tag.split("+")[0])))
+    if tag != "plain" and pkg in SMALL:
+        # These packages say that they use no tasks.
+        m = open(f"{w}/pkg/{pkg}/package.blood").read(); assert "caps: []" in m
+        open(f"{w}/pkg/{pkg}/package.blood", "w").write(m.replace("caps: []", "caps: [.Scheduler]"))
+    if "+std" in tag: open(f"{w}/std/aa_hs_pad.blood", "w").write(pad("std", 150))
+    p = subprocess.run([blood, "hash", f"pkg/{pkg}", *(["--defs"] if defs else []), "--json"], cwd=w, capture_output=True, text=True, errors="replace",
+                       env=dict(os.environ, BLOOD_CACHE_DIR=top + "/cache", BLOOD_SHARED_VERDICTS="0", BLOOD_PKG_ALLOW_LOCAL="1"))
+    rows = [json.loads(l) for l in p.stdout.splitlines() if l.startswith("{")]
+    if not rows or not rows[-1].get("hashes"): sys.exit(f"{pkg} {tag}: {p.stdout[:700]}{p.stderr[:700]}")
+    return {(r["kind"], r["name"]): r.get("def" if defs else "run") or r.get("def") or "none" for r in rows[-1]["hashes"] if "_hs_" not in r["name"]}
+
+bad = 0
+jobs = [(pkg, defs, tag) for pkg in names for defs in ([True, False] if pkg in SMALL else [True]) for tag in ("plain", "90", "300+std")]
+with ThreadPoolExecutor(4) as ex: got = dict(zip(jobs, ex.map(lambda j: hashes(j[0], j[2], j[1]), jobs)))
+for pkg, defs in dict.fromkeys(j[:2] for j in jobs):
+    plain = got[pkg, defs, "plain"]
+    for tag in ("90", "300+std"):
+        now = got[pkg, defs, tag]; every = sorted(n for (_, n), h in plain.items() if now.get((_, n)) != h)
+        moved = [n for n in every if n not in DERIVED]; bad += len(moved)
+        print(f"{pkg:8} {'definition' if defs else 'run':10} {len(plain):5} hashes, {tag + ' added':14} {len(moved)} moved" + (f": {', '.join(moved[:6])}" if moved else "") + (f" ({len(every) - len(moved)} because Blood derives other code)" if len(every) > len(moved) else ""))
+shutil.rmtree(tmp)
+print("nothing moved" if not bad else f"{bad} moved")
+sys.exit(1 if bad else 0)

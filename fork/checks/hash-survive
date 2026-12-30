@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Check that a new Blood release moves definition hashes only where code changed.
+
+usage: hash-survive OLD OLD_TAG NEW NEW_TAG [PACKAGE...]
+       such as: hash-survive ./blood-26 v0.0.26 ./blood-27 v0.0.27
+       OLD and NEW are builds of the fork, on the release each tag names
+
+Hashes each package of the old and the new release, with the compiler of its own release, and says
+how many hashes moved. Then hashes the same source with both compilers: a hash that differs there
+says something about the compiler and not the code, which is wrong.
+"""
+import json, os, shutil, subprocess, sys, tempfile
+
+if len(sys.argv) < 5: sys.exit(__doc__)
+old, old_tag, new, new_tag = sys.argv[1:5]; names = sys.argv[5:] or ["csv", "semver", "http"]
+blood = {old_tag: os.path.abspath(old), new_tag: os.path.abspath(new)}
+FORK = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+tmp = os.path.realpath(tempfile.mkdtemp(prefix="hash-survive-"))
+for tag in blood:
+    os.makedirs(f"{tmp}/{tag}")
+    tar = subprocess.run(["git", "-C", FORK, "archive", tag, "std", "pkg"], check=True, capture_output=True).stdout
+    subprocess.run(["tar", "-xf", "-", "-C", f"{tmp}/{tag}"], input=tar, check=True)
+    open(f"{tmp}/{tag}/workspace.blood", "w").write('Workspace { members: ["std", "pkg/**"] }\n')
+
+def hashes(source, compiler, pkg):
+    """The definition hash of everything in `pkg`, or None when this compiler refuses the source."""
+    space = f"{tmp}/{source}-by-{compiler}"
+    if not os.path.isdir(space): subprocess.run(["cp", "-cR", f"{tmp}/{source}", space], check=True)
+    env = dict(os.environ, BLOOD_CACHE_DIR=f"{space}-cache", BLOOD_PKG_ALLOW_LOCAL="1", BLOOD_SHARED_VERDICTS="0")
+    p = subprocess.run([blood[compiler], "hash", f"pkg/{pkg}", "--defs", "--json"], cwd=space, env=env, capture_output=True, text=True, errors="replace")
+    rows = [json.loads(l) for l in p.stdout.splitlines() if l.startswith("{")]
+    return {(r["kind"], r["name"]): r["def"] for r in rows[-1]["hashes"]} if rows and rows[-1].get("hashes") else None
+
+bad = compared = 0
+for pkg in names:
+    a, b = hashes(old_tag, old_tag, pkg), hashes(new_tag, new_tag, pkg)
+    if a is None or b is None: sys.exit(f"{pkg}: a compiler refuses its own release")
+    both = [k for k in a if k in b]
+    print(f"{pkg:8} {len(both)} definitions in both releases, {sum(a[k] != b[k] for k in both)} hashes moved")
+    for source, mine, other in ((old_tag, a, new_tag), (new_tag, b, old_tag)):
+        same = hashes(source, other, pkg)
+        if same is None: print(f"         source of {source}: {other} refuses it, so nothing to compare"); continue
+        differ = sorted(n for (k, n), h in mine.items() if same.get((k, n)) != h); compared += len(mine); bad += len(differ)
+        print(f"         source of {source}: {len(differ)} of {len(mine)} differ between the compilers" + (f": {', '.join(differ[:4])}" if differ else ""))
+shutil.rmtree(tmp)
+if not compared: sys.exit("nothing was compared")
+print("every move is a change in the code" if not bad else f"{bad} differ because of the compiler")
+sys.exit(1 if bad else 0)
